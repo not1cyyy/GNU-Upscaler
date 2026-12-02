@@ -6,6 +6,7 @@
 
 #include <menu/menu_overlay_dx.h>
 #include <misc/DeferredRelease.h>
+#include <misc/FrameLimit.h>
 #include <resource_tracking/ResTrack_dx12.h>
 
 #include <magic_enum.hpp>
@@ -186,9 +187,10 @@ void XeFG_Dx12::ConfigureSwapchainWaitable(IDXGISwapChain* sc)
         DXGI_SWAP_CHAIN_DESC1 d1 {};
         if (SUCCEEDED(sc2->GetDesc1(&d1)) && (d1.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT))
         {
-            // Allow 2 frames in flight when non-blocking wait is configured so CPU dispatch & GPU FG can overlap
+            // Allow 2 frames in flight when non-blocking wait or Virtual VSync is enabled so CPU dispatch & GPU FG can overlap
             const bool nonBlockingWait = !Config::Instance()->FGXeFGPaceOnSwapchain.value_or(true) ||
-                                         Config::Instance()->FGXeFGMaxWaitMs.value_or_default() == 0;
+                                         Config::Instance()->FGXeFGMaxWaitMs.value_or_default() == 0 ||
+                                         Config::Instance()->FramerateLimitFgSubframeMode.value_or_default() > 0;
             const UINT maxLatency = nonBlockingWait ? 2 : 1;
             sc2->SetMaximumFrameLatency(maxLatency);
             _swapchainWaitable = sc2->GetFrameLatencyWaitableObject();
@@ -1643,14 +1645,19 @@ bool XeFG_Dx12::Present()
 
     const bool paceOnSwapchain = Config::Instance()->FGXeFGPaceOnSwapchain.value_or(true);
     const DWORD waitMs =
-        static_cast<DWORD>(std::clamp(Config::Instance()->FGXeFGMaxWaitMs.value_or_default(), 0, 100));
+        FrameLimit::isSubframePacingActive()
+            ? 0
+            : static_cast<DWORD>(std::clamp(Config::Instance()->FGXeFGMaxWaitMs.value_or_default(), 0, 100));
 
     // Dispatch XeFG interpolation to the GPU before draining waitable swapchain backpressure
     const bool dispatched = Dispatch();
 
     if (paceOnSwapchain && _swapchainWaitable != nullptr && IsActive() && !IsPaused())
     {
+        const uint64_t waitStart = (waitMs > 0) ? Util::GetTimestamp() : 0ULL;
         WaitForSingleObjectEx(_swapchainWaitable, waitMs, TRUE);
+        if (waitStart > 0)
+            FrameLimit::recordFgGameWaitNs(Util::GetTimestamp() - waitStart);
     }
 
     return dispatched;

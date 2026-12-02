@@ -124,7 +124,7 @@ Replace `dxgi` if you chose another proxy (for example `version=n,b`). To avoid 
 
 Upstream Intel XeFG caps interpolation at 4x and locks it to Intel Arc GPUs. GNU-Upscaler scans `libxess_fg.dll` in memory with AOB patterns and unlocks `2x`, `3x`, `4x`, `6x`, and `10x` (`InterpolationCount` `1` through `9`) on AMD, Intel, and NVIDIA GPUs without an external ASI loader.
 
-To keep 3x+ XeFG stable under VKD3D-Proton, it scales swapchain `minImageCount`, staggers sub-frames with an open-loop Virtual VSync clock (`FramerateLimitFgSubframeMode`), and bounds DXGI latency waits (`PaceOnSwapchain=true`, `MaxWaitMs=2`).
+To keep 3x+ FG stable under VKD3D-Proton, it scales swapchain `minImageCount` dynamically, paces sub-frames with a closed-loop / `VK_EXT_present_timing`-scheduled Virtual VSync controller (`FramerateLimitFgSubframeMode`), and bounds DXGI latency waits (`PaceOnSwapchain=true`, `MaxWaitMs=2`).
 
 A shared dynamic frame generation controller (`FG_DynamicController`) works across XeFG (`DynamicMFG`), FSR-FG (DX12 and Vulkan), and DLSS-G (`DynamicFG`):
 

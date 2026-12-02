@@ -7498,7 +7498,11 @@ void MenuCommon::RenderFramerateSettings(RenderMenuContext& ctx)
         if (syncStats.gpuSyncActive)
             currentMethod.append(syncStats.gpuSyncStrict ? " + GPU SyncFlush" : " + GPU Queue<=1");
         if (syncStats.fgSubframePacingActive && syncStats.fgSubframeMultiplier > 0)
-            currentMethod.append(std::format(" + FG {}x VirtualVSync", syncStats.fgSubframeMultiplier));
+        {
+            currentMethod.append(syncStats.fgSubframeHwScheduled
+                                     ? std::format(" + FG {}x VirtualVSync [HW]", syncStats.fgSubframeMultiplier)
+                                     : std::format(" + FG {}x VirtualVSync", syncStats.fgSubframeMultiplier));
+        }
         if (syncStats.vblankLocked && syncStats.detectedRefreshHz > 0.0)
             currentMethod.append(std::format(" + VBlank PLL ({:.1f} Hz)", syncStats.detectedRefreshHz));
         if (syncStats.gamescopeLimiterDetected)
@@ -7514,8 +7518,8 @@ void MenuCommon::RenderFramerateSettings(RenderMenuContext& ctx)
         ImGui::Text("Current method: %s", currentMethod.c_str());
 
         if (syncStats.displayTimingActive || syncStats.presentTimingExtActive || syncStats.presentWaitActive ||
-            syncStats.vblankLocked || syncStats.gpuSyncActive || syncStats.lastCpuWorkUs > 0 ||
-            syncStats.lastGpuWorkUs > 0)
+            syncStats.vblankLocked || syncStats.gpuSyncActive || syncStats.fgSubframePacingActive ||
+            syncStats.lastCpuWorkUs > 0 || syncStats.lastGpuWorkUs > 0)
         {
             const std::string marginText =
                 syncStats.lastPresentMarginUs > 0
@@ -7525,13 +7529,16 @@ void MenuCommon::RenderFramerateSettings(RenderMenuContext& ctx)
                 syncStats.activeMaxInFlight > 0 ? std::format(" | InFlight: {}", syncStats.activeMaxInFlight) : "";
             const std::string calText = syncStats.calibratedTimestampsActive ? " [Cal]" : "";
             const char* syncSource =
-                syncStats.displayTimingScheduleActive
-                    ? (syncStats.presentTimingExtActive ? "PresentTiming (Scheduled)" : "DisplayTiming (Scheduled)")
-                    : (syncStats.presentTimingExtActive ? "PresentTiming [EXT]"
-                       : syncStats.displayTimingActive  ? "DisplayTiming"
-                       : syncStats.presentWaitActive    ? "PresentWait"
-                       : syncStats.gpuSyncActive        ? (syncStats.gpuSyncStrict ? "GPU SyncFlush" : "GPU Queue<=1")
-                                                        : "DXGI Sync");
+                syncStats.fgSubframeHwScheduled
+                    ? "VirtualVSync (HW Scheduled)"
+                    : (syncStats.displayTimingScheduleActive
+                           ? (syncStats.presentTimingExtActive ? "PresentTiming (Scheduled)"
+                                                               : "DisplayTiming (Scheduled)")
+                           : (syncStats.presentTimingExtActive ? "PresentTiming [EXT]"
+                              : syncStats.displayTimingActive  ? "DisplayTiming"
+                              : syncStats.presentWaitActive    ? "PresentWait"
+                              : syncStats.gpuSyncActive        ? (syncStats.gpuSyncStrict ? "GPU SyncFlush" : "GPU Queue<=1")
+                                                               : "DXGI Sync"));
             const std::string gpuText =
                 syncStats.lastGpuJitterUs > 0
                     ? std::format("{:.2f} (+-{:.2f}) ms", syncStats.lastGpuWorkUs / 1000.0,
@@ -7539,7 +7546,10 @@ void MenuCommon::RenderFramerateSettings(RenderMenuContext& ctx)
                     : std::format("{:.2f} ms", syncStats.lastGpuWorkUs / 1000.0);
             const std::string jitterText =
                 syncStats.lastPacingJitterUs > 0
-                    ? std::format(" | Jitter: {:.2f} ms", syncStats.lastPacingJitterUs / 1000.0)
+                    ? (syncStats.lastPacingWorstSpikeUs > 0
+                           ? std::format(" | Jitter: {:.2f} ms (max {:.2f})", syncStats.lastPacingJitterUs / 1000.0,
+                                         syncStats.lastPacingWorstSpikeUs / 1000.0)
+                           : std::format(" | Jitter: {:.2f} ms", syncStats.lastPacingJitterUs / 1000.0))
                     : "";
             ImGui::Text("Sync: %s%s%s%s%s%s | CPU: %.2f ms | GPU: %s | Slack: %llu us", syncSource, calText.c_str(),
                         syncStats.vblankLocked ? " (Locked)" : " (Async/VRR)", marginText.c_str(),
@@ -7553,7 +7563,7 @@ void MenuCommon::RenderFramerateSettings(RenderMenuContext& ctx)
                                "External limiter detected (DXVK_FRAME_RATE / MANGOHUD); unset it to avoid double pacing");
         }
 
-        if (FrameLimit::targetFps() > 0.0f)
+        if (FrameLimit::targetFps() > 0.0f || syncStats.fgSubframePacingActive)
         {
             float pacerHistory[120] {};
             int count = 0;
@@ -7611,15 +7621,14 @@ void MenuCommon::RenderFramerateSettings(RenderMenuContext& ctx)
                 "Back-Edge: Simple post-present sleep.",
                 [&]() -> std::string
                 {
-                    const auto flStats = FrameLimit::getStats();
-                    const float jitterMs = static_cast<float>(flStats.lastPacingJitterUs) / 1000.0f;
+                    const float jitterMs = static_cast<float>(syncStats.lastPacingJitterUs) / 1000.0f;
                     if (jitterMs > 1.2f)
                         return std::format("Live output: Pacing jitter {:.2f} ms. Try Front-Edge Sync (mode 1) for tighter frame times.",
                                              jitterMs);
                     return std::format("Live output: CPU {:.2f} ms | GPU {:.2f} ms | Jitter {:.2f} ms{}.",
-                                       static_cast<float>(flStats.lastCpuWorkUs) / 1000.0f,
-                                       static_cast<float>(flStats.lastGpuWorkUs) / 1000.0f, jitterMs,
-                                       flStats.vblankLocked ? " (VBlank locked)" : "");
+                                       static_cast<float>(syncStats.lastCpuWorkUs) / 1000.0f,
+                                       static_cast<float>(syncStats.lastGpuWorkUs) / 1000.0f, jitterMs,
+                                       syncStats.vblankLocked ? " (VBlank locked)" : "");
                 },
                 "Framerate.LimitMode");
 
@@ -7641,15 +7650,14 @@ void MenuCommon::RenderFramerateSettings(RenderMenuContext& ctx)
                 "Bounds swapchain queue buildup using VK_KHR_present_wait / waitable frame latency (recommended: Auto).",
                 [&]() -> std::string
                 {
-                    const auto flStats = FrameLimit::getStats();
                     const auto fs = FrameStats::Compute();
                     if (rawInFlight == -1)
                         return "Live output: Off. Set to Auto (0) or 1-2 to eliminate swapchain buffering lag.";
-                    if (fs.samples >= 30 && flStats.activeMaxInFlight == 1 && fs.low1Fps < fs.avgFps * 0.70f)
+                    if (fs.samples >= 30 && syncStats.activeMaxInFlight == 1 && fs.low1Fps < fs.avgFps * 0.70f)
                         return std::format("Live output: Active depth 1 (1% low {:.1f} vs avg {:.1f} FPS). Raise to 2 if throughput drops.",
                                              fs.low1Fps, fs.avgFps);
                     return std::format("Live output: Bounding {} in-flight presents (GPU {:.2f} ms). Lower to 1 for min lag; 2-3 if GPU-bound.",
-                                       flStats.activeMaxInFlight, static_cast<float>(flStats.lastGpuWorkUs) / 1000.0f);
+                                       syncStats.activeMaxInFlight, static_cast<float>(syncStats.lastGpuWorkUs) / 1000.0f);
                 },
                 "Framerate.MaxInFlight");
 
@@ -7677,13 +7685,12 @@ void MenuCommon::RenderFramerateSettings(RenderMenuContext& ctx)
                 "Synchronizes GPU completion before Present across D3D12, D3D11, and Vulkan (recommended: Auto).",
                 [&]() -> std::string
                 {
-                    const auto flStats = FrameLimit::getStats();
                     if (gpuSyncMode == 0)
                         return "Live output: Off. Use Auto (1) to cap GPU queue lag even alongside Reflex/AntiLag.";
                     return std::format("Live output: {} (GPU {:.2f} ms, jitter {:.2f} ms). Use Strict (2) if GPU-bound input lag persists; Auto (1) for best FPS.",
-                                       flStats.gpuSyncStrict ? "Depth-0 SyncFlush" : "Depth-1 Bounded",
-                                       static_cast<float>(flStats.lastGpuWorkUs) / 1000.0f,
-                                       static_cast<float>(flStats.lastGpuJitterUs) / 1000.0f);
+                                       syncStats.gpuSyncStrict ? "Depth-0 SyncFlush" : "Depth-1 Bounded",
+                                       static_cast<float>(syncStats.lastGpuWorkUs) / 1000.0f,
+                                       static_cast<float>(syncStats.lastGpuJitterUs) / 1000.0f);
                 },
                 "Framerate.GpuSync");
 
@@ -7692,16 +7699,19 @@ void MenuCommon::RenderFramerateSettings(RenderMenuContext& ctx)
             if (ImGui::Combo("FG Virtual VSync", &subframeMode, subframeItems, IM_ARRAYSIZE(subframeItems)))
                 config->FramerateLimitFgSubframeMode = subframeMode;
             GnuUi::HelpWithLiveAdvice(
-                "Closed-loop subframe staggering for FG outputs (XeFG / FSRFG / DLSSG), supporting both capped and uncapped VRR.",
+                "Closed-loop / hardware-scheduled subframe pacing for FG outputs across capped and uncapped VRR.\n"
+                "Mode 2 (2x+) avoids double-pacing backends that already pace 2x output (FSR-FG / Windows DLSS-G).",
                 [&]() -> std::string
                 {
-                    const auto flStats = FrameLimit::getStats();
                     if (subframeMode == 0)
                         return "Live output: Off. Enable 3x+ (1) or 2x+ (2) if generated frames burst back-to-back.";
-                    return flStats.fgSubframePacingActive
-                               ? std::format("Live output: Active ({}x FG, jitter {:.2f} ms). Keeps subframes evenly spaced.",
-                                             flStats.fgSubframeMultiplier,
-                                             static_cast<float>(flStats.lastPacingJitterUs) / 1000.0f)
+                    return syncStats.fgSubframePacingActive
+                               ? std::format("Live output: Active ({}x FG, {}, {} jitter {:.2f} ms, worst {:.2f} ms).",
+                                             syncStats.fgSubframeMultiplier,
+                                             syncStats.fgSubframeHwScheduled ? "HW Scheduled" : "CPU Paced",
+                                             syncStats.fgSubframeScanoutMeasured ? "scanout" : "present",
+                                             static_cast<float>(syncStats.lastPacingJitterUs) / 1000.0f,
+                                             static_cast<float>(syncStats.lastPacingWorstSpikeUs) / 1000.0f)
                                : "Live output: Armed (waiting for multi-frame FG output presents). Use mode 2 to include 2x FG.";
                 },
                 "Framerate.FgSubframeMode");

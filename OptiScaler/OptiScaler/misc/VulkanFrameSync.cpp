@@ -1,6 +1,8 @@
 #include "pch.h"
 #include "VulkanFrameSync.h"
 
+#include "Config.h"
+#include "FgVirtualVsync.h"
 #include "FrameLimit.h"
 #include "State.h"
 #include "Util.h"
@@ -51,6 +53,7 @@ struct ObserverProbe
     std::shared_ptr<VulkanFrameSync::SwapchainSyncState> state;
     uint64_t presentId = 0;
     uint64_t submitNs = 0;
+    bool fgPresent = false;
 };
 
 constexpr size_t kMaxPendingProbes = 8;
@@ -63,8 +66,7 @@ std::thread g_observerThread;
 
 bool IsVsyncPresentMode(VkPresentModeKHR mode)
 {
-    return mode == VK_PRESENT_MODE_FIFO_KHR || mode == VK_PRESENT_MODE_FIFO_RELAXED_KHR ||
-           mode == VK_PRESENT_MODE_FIFO_LATEST_READY_KHR;
+    return mode == VK_PRESENT_MODE_FIFO_KHR || mode == VK_PRESENT_MODE_FIFO_RELAXED_KHR;
 }
 
 bool HasExtensionName(const std::vector<const char*>& list, const char* target)
@@ -253,6 +255,11 @@ void ObserverLoop()
 
                 FrameLimit::recordScanoutTimestamp(submitNs, scanoutNs, 0, 0,
                                                    IsVsyncPresentMode(state->presentMode), false);
+                if ((probe.fgPresent || FgVirtualVsync::isActive()) && !state->presentTimingExtEnabled &&
+                    !state->hasDisplayTiming)
+                {
+                    FgVirtualVsync::recordScanoutSample(scanoutNs);
+                }
             }
         }
     }
@@ -269,7 +276,7 @@ void EnsureObserverStarted()
 }
 
 void SubmitObserverProbe(const std::shared_ptr<VulkanFrameSync::SwapchainSyncState>& state, uint64_t presentId,
-                         uint64_t submitNs)
+                         uint64_t submitNs, bool fgPresent)
 {
     if (!state || state->waitForPresent == nullptr || presentId == 0 || state->destroying.load(std::memory_order_acquire) ||
         State::Instance().isShuttingDown)
@@ -285,7 +292,7 @@ void SubmitObserverProbe(const std::shared_ptr<VulkanFrameSync::SwapchainSyncSta
         if (g_pendingProbes.size() >= kMaxPendingProbes)
             g_pendingProbes.pop_front();
 
-        g_pendingProbes.push_back({ state, presentId, submitNs });
+        g_pendingProbes.push_back({ state, presentId, submitNs, fgPresent });
     }
     g_observerCv.notify_one();
 }
@@ -384,8 +391,8 @@ void AttachPresentId(VulkanFrameSync::SwapchainSyncState& state, VkPresentInfoKH
 }
 
 void HandleGoogleDisplayTiming(VulkanFrameSync::SwapchainSyncState& state, VkSwapchainKHR swapchain,
-                               VkPresentInfoKHR* pPresentInfo, bool dxgiBacked, bool isVsync,
-                               VulkanFrameSync::PresentScope& scope)
+                               VkPresentInfoKHR* pPresentInfo, bool dxgiBacked, bool isVsync, bool isFgMode,
+                               uint64_t fgTargetQpcNs, VulkanFrameSync::PresentScope& scope)
 {
     if (!state.hasDisplayTiming || state.getPastPresentationTiming == nullptr)
         return;
@@ -413,6 +420,9 @@ void HandleGoogleDisplayTiming(VulkanFrameSync::SwapchainSyncState& state, VkSwa
 
             FrameLimit::recordScanoutTimestamp(0, timings[i].actualPresentTime, state.refreshDurationNs,
                                                timings[i].presentMargin, isVsync, true);
+
+            if ((isFgMode || FgVirtualVsync::isActive()) && timings[i].actualPresentTime > 0)
+                FgVirtualVsync::recordScanoutSample(timings[i].actualPresentTime);
         }
     }
 
@@ -423,9 +433,21 @@ void HandleGoogleDisplayTiming(VulkanFrameSync::SwapchainSyncState& state, VkSwa
         if (tid == 0)
             tid = ++state.nextTimingId;
 
+        uint64_t desiredDisplay = 0;
+        if (!isFgMode)
+        {
+            desiredDisplay = FrameLimit::getDesiredDisplayTimeNs(dxgiBacked);
+        }
+        else if (fgTargetQpcNs > 0 && Config::Instance()->FramerateLimitDisplayTimingSchedule.value_or_default())
+        {
+            // Keep a 350us cushion ahead of CPU sleep target so wakeup jitter does not slip to the next cycle
+            const uint64_t cushionedQpc = (fgTargetQpcNs > 350'000ULL) ? (fgTargetQpcNs - 350'000ULL) : fgTargetQpcNs;
+            desiredDisplay = FrameLimit::convertQpcToDisplayTimeNs(cushionedQpc, 200'000'000ULL);
+        }
+
         scope.usedTimingId = tid;
         scope.presentTime.presentID = tid;
-        scope.presentTime.desiredPresentTime = FrameLimit::getDesiredDisplayTimeNs(dxgiBacked);
+        scope.presentTime.desiredPresentTime = desiredDisplay;
         scope.presentTimesInfo.sType = VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE;
         scope.presentTimesInfo.pNext = pPresentInfo->pNext;
         scope.presentTimesInfo.swapchainCount = 1;
@@ -435,8 +457,8 @@ void HandleGoogleDisplayTiming(VulkanFrameSync::SwapchainSyncState& state, VkSwa
 }
 
 void HandlePresentTimingExt(VulkanFrameSync::SwapchainSyncState& state, VkSwapchainKHR swapchain,
-                            VkPresentInfoKHR* pPresentInfo, bool dxgiBacked, bool isVsync,
-                            VulkanFrameSync::PresentScope& scope)
+                            VkPresentInfoKHR* pPresentInfo, bool dxgiBacked, bool isVsync, bool isFgMode,
+                            uint64_t fgTargetQpcNs, bool* outHwScheduled, VulkanFrameSync::PresentScope& scope)
 {
     if (!state.presentTimingExtEnabled || state.getPastPresentationTimingExt == nullptr)
         return;
@@ -500,12 +522,18 @@ void HandlePresentTimingExt(VulkanFrameSync::SwapchainSyncState& state, VkSwapch
                         FrameLimit::calibrateDisplayClock(rawTime, matchedQpc);
                 }
                 FrameLimit::recordScanoutTimestamp(0, rawTime, state.refreshDurationNs, 0, isVsync, true, true);
+                if (isFgMode || FgVirtualVsync::isActive())
+                    FgVirtualVsync::recordScanoutSample(rawTime);
             }
             else if (timings[i].timeDomain == VK_TIME_DOMAIN_QUERY_PERFORMANCE_COUNTER_KHR)
             {
                 const uint64_t qpcNs = Util::QpcToNs(static_cast<int64_t>(rawTime));
                 if (qpcNs > 0)
+                {
                     FrameLimit::recordScanoutTimestamp(0, qpcNs, state.refreshDurationNs, 0, isVsync, false, true);
+                    if (isFgMode || FgVirtualVsync::isActive())
+                        FgVirtualVsync::recordScanoutSample(qpcNs);
+                }
             }
         }
     }
@@ -525,15 +553,31 @@ void HandlePresentTimingExt(VulkanFrameSync::SwapchainSyncState& state, VkSwapch
         if (state.hasPresentAtAbsoluteTime)
         {
             const bool isQpcDomain = (state.presentTimingDomain == VK_TIME_DOMAIN_QUERY_PERFORMANCE_COUNTER_KHR);
-            const uint64_t desiredNs = FrameLimit::getDesiredDisplayTimeNs(dxgiBacked, isQpcDomain);
-            if (desiredNs > 0)
-                targetTime = isQpcDomain ? Util::NsToQpc(desiredNs) : desiredNs;
+            if (!isFgMode)
+            {
+                const uint64_t desiredNs = FrameLimit::getDesiredDisplayTimeNs(dxgiBacked, isQpcDomain);
+                if (desiredNs > 0)
+                    targetTime = isQpcDomain ? Util::NsToQpc(desiredNs) : desiredNs;
+            }
+            else if (fgTargetQpcNs > 0 && Config::Instance()->FramerateLimitDisplayTimingSchedule.value_or_default())
+            {
+                const uint64_t nowQpc = Util::GetTimestamp();
+                if (fgTargetQpcNs > nowQpc && (fgTargetQpcNs - nowQpc) <= 200'000'000ULL)
+                {
+                    if (isQpcDomain)
+                        targetTime = Util::NsToQpc(fgTargetQpcNs);
+                    else
+                        targetTime = FrameLimit::convertQpcToDisplayTimeNs(fgTargetQpcNs, 200'000'000ULL);
+                }
+                if (targetTime > 0 && outHwScheduled != nullptr)
+                    *outHwScheduled = true;
+            }
         }
 
         scope.presentTimingInfo.sType = VK_STRUCTURE_TYPE_PRESENT_TIMING_INFO_EXT;
         scope.presentTimingInfo.pNext = nullptr;
         scope.presentTimingInfo.flags =
-            (targetTime > 0 && isVsync) ? VK_PRESENT_TIMING_INFO_PRESENT_AT_NEAREST_REFRESH_CYCLE_BIT_EXT : 0;
+            (targetTime > 0 && !isFgMode && isVsync) ? VK_PRESENT_TIMING_INFO_PRESENT_AT_NEAREST_REFRESH_CYCLE_BIT_EXT : 0;
         scope.presentTimingInfo.targetTime = targetTime;
         scope.presentTimingInfo.timeDomainId = state.presentTimingDomainId;
         scope.presentTimingInfo.presentStageQueries =
@@ -655,7 +699,7 @@ void VulkanFrameSync::PrepareDeviceExtensions(VkPhysicalDevice physicalDevice, V
         const bool driverSupportsPresentWait = SupportsDeviceExtension(supported, VK_KHR_PRESENT_WAIT_EXTENSION_NAME);
         const bool driverSupportsPresentTiming = SupportsDeviceExtension(supported, VK_EXT_PRESENT_TIMING_EXTENSION_NAME);
 
-        if (!hasDisplayTiming && (hasPresentTiming || (driverSupportsPresentTiming && getSurfaceCaps2 != nullptr)) &&
+        if ((hasPresentTiming || (driverSupportsPresentTiming && getSurfaceCaps2 != nullptr)) &&
             (driverSupportsPresentId || hasPresentId) && getPhysicalDeviceFeatures2 != nullptr)
         {
             const auto* existingTiming = FindStructInPNext<VkPhysicalDevicePresentTimingFeaturesEXT>(
@@ -943,10 +987,12 @@ void VulkanFrameSync::OnDeviceDestroyed(VkDevice device)
 
 void VulkanFrameSync::PrepareSwapchainCreate(VkDevice device, VkSwapchainCreateInfoKHR& localCreateInfo,
                                              const VkSwapchainCreateInfoKHR*& pCreateInfo,
-                                             bool& outAddedPresentTimingBit, uint32_t& outSupportedStageMask)
+                                             bool& outAddedPresentTimingBit, uint32_t& outSupportedStageMask,
+                                             bool& outSupportsAbsoluteTime)
 {
     outAddedPresentTimingBit = false;
     outSupportedStageMask = 0;
+    outSupportsAbsoluteTime = false;
 
     if (device == VK_NULL_HANDLE || pCreateInfo == nullptr || pCreateInfo->surface == VK_NULL_HANDLE)
         return;
@@ -960,11 +1006,8 @@ void VulkanFrameSync::PrepareSwapchainCreate(VkDevice device, VkSwapchainCreateI
         devInfo = it->second;
     }
 
-    if (!devInfo.hasPresentTiming || devInfo.hasDisplayTiming || devInfo.physicalDevice == VK_NULL_HANDLE ||
-        devInfo.getSurfaceCaps2 == nullptr)
-    {
+    if (!devInfo.hasPresentTiming || devInfo.physicalDevice == VK_NULL_HANDLE || devInfo.getSurfaceCaps2 == nullptr)
         return;
-    }
 
     VkPresentTimingSurfaceCapabilitiesEXT timingCaps {
         VK_STRUCTURE_TYPE_PRESENT_TIMING_SURFACE_CAPABILITIES_EXT
@@ -978,6 +1021,7 @@ void VulkanFrameSync::PrepareSwapchainCreate(VkDevice device, VkSwapchainCreateI
         timingCaps.presentTimingSupported == VK_TRUE)
     {
         outSupportedStageMask = timingCaps.presentStageQueries;
+        outSupportsAbsoluteTime = (timingCaps.presentAtAbsoluteTimeSupported == VK_TRUE);
         if ((pCreateInfo->flags & VK_SWAPCHAIN_CREATE_PRESENT_TIMING_BIT_EXT) == 0)
         {
             if (pCreateInfo != &localCreateInfo)
@@ -993,7 +1037,7 @@ void VulkanFrameSync::PrepareSwapchainCreate(VkDevice device, VkSwapchainCreateI
 
 void VulkanFrameSync::OnSwapchainCreated(VkDevice device, VkSwapchainKHR swapchain, VkPresentModeKHR presentMode,
                                          VkSwapchainKHR oldSwapchain, bool presentTimingEnabled,
-                                         uint32_t supportedPresentStages)
+                                         uint32_t supportedPresentStages, bool supportsAbsoluteTime)
 {
     if (device == VK_NULL_HANDLE || swapchain == VK_NULL_HANDLE)
         return;
@@ -1013,6 +1057,7 @@ void VulkanFrameSync::OnSwapchainCreated(VkDevice device, VkSwapchainKHR swapcha
     auto state = std::make_shared<SwapchainSyncState>();
     state->device = device;
     state->swapchain = swapchain;
+    state->creationPresentMode = presentMode;
     state->presentMode = presentMode;
     state->waitForPresent = devInfo.waitForPresent;
     state->getRefreshCycleDuration = devInfo.getRefreshCycleDuration;
@@ -1031,8 +1076,8 @@ void VulkanFrameSync::OnSwapchainCreated(VkDevice device, VkSwapchainKHR swapcha
     state->hasPresentId = devInfo.hasPresentId;
     state->hasPresentWait = devInfo.hasPresentWait;
     state->hasDisplayTiming = devInfo.hasDisplayTiming;
-    state->presentTimingExtEnabled = devInfo.hasPresentTiming && !devInfo.hasDisplayTiming && presentTimingEnabled;
-    state->hasPresentAtAbsoluteTime = devInfo.hasPresentAtAbsoluteTime;
+    state->presentTimingExtEnabled = devInfo.hasPresentTiming && presentTimingEnabled;
+    state->hasPresentAtAbsoluteTime = devInfo.hasPresentAtAbsoluteTime && supportsAbsoluteTime;
     state->presentTimingStageMask = supportedPresentStages;
     state->hasCalibratedTimestamps = devInfo.hasCalibratedTimestamps;
     state->hasCalibratedQpc = devInfo.hasCalibratedQpc;
@@ -1202,6 +1247,24 @@ void VulkanFrameSync::SyncGpu(VkQueue queue, const VkPresentInfoKHR* pPresentInf
     }
 }
 
+VkPresentModeKHR VulkanFrameSync::GetEffectivePresentMode(const VkPresentInfoKHR* pPresentInfo, VkPresentModeKHR fallback)
+{
+    if (pPresentInfo == nullptr || pPresentInfo->swapchainCount == 0 || pPresentInfo->pSwapchains == nullptr)
+        return fallback;
+
+    if (const auto* modeInfo = FindStructInPNext<VkSwapchainPresentModeInfoEXT>(
+            pPresentInfo->pNext, VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODE_INFO_EXT))
+    {
+        if (modeInfo->swapchainCount >= 1 && modeInfo->pPresentModes != nullptr)
+            return modeInfo->pPresentModes[0];
+    }
+
+    if (auto state = ResolveSwapchain(pPresentInfo->pSwapchains[0]))
+        return state->creationPresentMode;
+
+    return fallback;
+}
+
 void VulkanFrameSync::PreparePresent(VkPresentInfoKHR* pPresentInfo, bool fgPresent, bool dxgiBacked,
                                      PresentScope& scope)
 {
@@ -1218,20 +1281,22 @@ void VulkanFrameSync::PreparePresent(VkPresentInfoKHR* pPresentInfo, bool fgPres
     if (state->hasCalibratedTimestamps && (state->calibratedSampleCounter++ % 120u) == 0u)
         CalibrateClockFromSwapchain(*state);
 
-    // Update live present mode if VK_EXT_swapchain_maintenance1 changes it per-present
+    // Update live present mode if VK_EXT_swapchain_maintenance1 changes it per-present, reverting to creation mode when omitted
+    state->presentMode = state->creationPresentMode;
     if (const auto* modeInfo = FindStructInPNext<VkSwapchainPresentModeInfoEXT>(
             pPresentInfo->pNext, VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODE_INFO_EXT))
     {
-        if (modeInfo->swapchainCount == 1 && modeInfo->pPresentModes != nullptr)
+        if (modeInfo->swapchainCount >= 1 && modeInfo->pPresentModes != nullptr)
             state->presentMode = modeInfo->pPresentModes[0];
     }
 
     const bool isVsync = IsVsyncPresentMode(state->presentMode);
 
     AttachPresentId(*state, pPresentInfo, scope);
-    HandleGoogleDisplayTiming(*state, swapchain, pPresentInfo, dxgiBacked, isVsync, scope);
-    if (!state->hasDisplayTiming)
-        HandlePresentTimingExt(*state, swapchain, pPresentInfo, dxgiBacked, isVsync, scope);
+    if (state->presentTimingExtEnabled)
+        HandlePresentTimingExt(*state, swapchain, pPresentInfo, dxgiBacked, isVsync, false, 0ULL, nullptr, scope);
+    else if (state->hasDisplayTiming)
+        HandleGoogleDisplayTiming(*state, swapchain, pPresentInfo, dxgiBacked, isVsync, false, 0ULL, scope);
 
     const int maxInFlight = FrameLimit::maxInFlightPresents();
     if (maxInFlight > 0 && state->hasPresentWait && state->waitForPresent != nullptr &&
@@ -1252,9 +1317,49 @@ void VulkanFrameSync::PreparePresent(VkPresentInfoKHR* pPresentInfo, bool fgPres
     scope.swapchainState = std::move(state);
 }
 
-void VulkanFrameSync::PostPresent(const PresentScope& scope, VkResult presentResult, uint64_t submitNs)
+void VulkanFrameSync::PrepareFgPresent(VkPresentInfoKHR* pPresentInfo, uint64_t targetPresentQpcNs,
+                                       bool& outHwScheduled, PresentScope& scope)
 {
-    if (!scope.swapchainState || scope.usedPresentId == 0)
+    outHwScheduled = false;
+    scope = {};
+    if (pPresentInfo == nullptr || pPresentInfo->swapchainCount != 1 || pPresentInfo->pSwapchains == nullptr)
+        return;
+
+    const VkSwapchainKHR swapchain = pPresentInfo->pSwapchains[0];
+    std::shared_ptr<SwapchainSyncState> state = ResolveSwapchain(swapchain);
+    if (!state || state->destroying.load(std::memory_order_acquire))
+        return;
+
+    if (state->hasCalibratedTimestamps && (state->calibratedSampleCounter++ % 120u) == 0u)
+        CalibrateClockFromSwapchain(*state);
+
+    state->presentMode = state->creationPresentMode;
+    if (const auto* modeInfo = FindStructInPNext<VkSwapchainPresentModeInfoEXT>(
+            pPresentInfo->pNext, VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODE_INFO_EXT))
+    {
+        if (modeInfo->swapchainCount >= 1 && modeInfo->pPresentModes != nullptr)
+            state->presentMode = modeInfo->pPresentModes[0];
+    }
+
+    const bool isVsync = IsVsyncPresentMode(state->presentMode);
+
+    AttachPresentId(*state, pPresentInfo, scope);
+    if (state->presentTimingExtEnabled)
+    {
+        HandlePresentTimingExt(*state, swapchain, pPresentInfo, false, isVsync, true, targetPresentQpcNs,
+                               &outHwScheduled, scope);
+    }
+    else if (state->hasDisplayTiming)
+    {
+        HandleGoogleDisplayTiming(*state, swapchain, pPresentInfo, false, isVsync, true, targetPresentQpcNs, scope);
+    }
+
+    scope.swapchainState = std::move(state);
+}
+
+void VulkanFrameSync::PostPresent(const PresentScope& scope, VkResult presentResult, uint64_t submitNs, bool fgPresent)
+{
+    if (!scope.swapchainState || (scope.usedPresentId == 0 && scope.usedTimingId == 0))
         return;
 
     if (presentResult != VK_SUCCESS && presentResult != VK_SUBOPTIMAL_KHR)
@@ -1268,8 +1373,13 @@ void VulkanFrameSync::PostPresent(const PresentScope& scope, VkResult presentRes
         scope.swapchainState->timingRingHead = (scope.swapchainState->timingRingHead + 1) % ring.size();
     }
 
-    if (scope.swapchainState->hasPresentWait)
-        SubmitObserverProbe(scope.swapchainState, scope.usedPresentId, submitNs);
+    const bool haveCalibratedTimingExt =
+        (scope.swapchainState->presentTimingExtEnabled || scope.swapchainState->hasDisplayTiming) &&
+        (scope.swapchainState->hasCalibratedTimestamps ||
+         scope.swapchainState->presentTimingDomain == VK_TIME_DOMAIN_QUERY_PERFORMANCE_COUNTER_KHR);
+
+    if (scope.swapchainState->hasPresentWait && scope.usedPresentId != 0 && (!fgPresent || !haveCalibratedTimingExt))
+        SubmitObserverProbe(scope.swapchainState, scope.usedPresentId, submitNs, fgPresent);
 }
 
 void VulkanFrameSync::Shutdown(bool canJoinThreads)

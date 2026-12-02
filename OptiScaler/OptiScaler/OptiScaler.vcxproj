@@ -443,6 +443,7 @@ copy NUL "$(SolutionDir)x64\Release\a\!! EXTRACT ALL FILES TO GAME FOLDER !!" /Y
     <ClInclude Include="inputs\XeSS_Proxy.h" />
     <ClInclude Include="inputs\XeSS_Vulkan.h" />
     <ClInclude Include="menu\font\Hack_Compressed.h" />
+    <ClInclude Include="misc\FgVirtualVsync.h" />
     <ClInclude Include="misc\FrameLimit.h" />
     <ClInclude Include="misc\VulkanFrameSync.h" />
     <ClInclude Include="misc\DeferredRelease.h" />
@@ -771,6 +772,7 @@ copy NUL "$(SolutionDir)x64\Release\a\!! EXTRACT ALL FILES TO GAME FOLDER !!" /Y
     <ClCompile Include="inputs\XeSS_Common.cpp" />
     <ClCompile Include="inputs\XeSS_Dbg.cpp" />
     <ClCompile Include="inputs\XeSS_Vulkan.cpp" />
+    <ClCompile Include="misc\FgVirtualVsync.cpp" />
     <ClCompile Include="misc\FrameLimit.cpp" />
     <ClCompile Include="misc\VulkanFrameSync.cpp" />
     <ClCompile Include="misc\DeferredRelease.cpp" />

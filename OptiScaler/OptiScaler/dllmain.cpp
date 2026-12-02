@@ -7,6 +7,7 @@
 #include "resource.h"
 #include "DllNames.h"
 #include "BuildInfo.h"
+#include "misc/FrameLimit.h"
 #include "misc/GameConfigs.h"
 #include "misc/VulkanFrameSync.h"
 #include "plugins/PluginApi.h"
@@ -2235,6 +2236,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
 
     case DLL_PROCESS_DETACH:
         State::Instance().isShuttingDown = true;
+        FrameLimit::shutdown();
         VulkanFrameSync::Shutdown(lpReserved == nullptr);
 
         // Unhooking and cleaning stuff causing issues during shutdown.

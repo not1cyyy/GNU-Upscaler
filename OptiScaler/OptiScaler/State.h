@@ -8,6 +8,7 @@
 #include <inputs/FG/Streamline_Inputs.h>
 #include <inputs/FG/Streamline_Inputs_Sl1_Dx12.h>
 
+#include <atomic>
 #include <chrono>
 #include <set>
 #include <deque>
@@ -440,7 +441,7 @@ class State
     std::optional<ApiUpscalerInput> setInputApiName;
     ApiUpscalerInput currentInputApiName;
 
-    bool isShuttingDown = false;
+    std::atomic<bool> isShuttingDown { false };
     std::set<PVOID> modulesToFree;
     std::mutex modulesToFreeMutex;
 

@@ -1,5 +1,6 @@
 #include "pch.h"
 #include "FrameLimit.h"
+#include "FgVirtualVsync.h"
 
 #include "Config.h"
 #include "State.h"
@@ -318,90 +319,6 @@ std::atomic<bool> g_gpuSyncStrictActive { false };
 std::atomic<uint64_t> g_pendingFrontEdgeNs { 0 };
 std::atomic<uint64_t> g_pendingPreSleptNs { 0 };
 
-// Leaf lock: never acquires g_pacerMutex or g_pllMutex
-std::mutex g_fgSubMutex;
-
-struct FgOpenLoopState
-{
-    uint64_t nextTargetNs = 0;
-    uint64_t lastOutputEdgeNs = 0;
-    uint64_t lastEntryNs = 0;
-    uint64_t batchDeadlineEndNs = 0;
-    uint64_t lastGamePresentNs = 0;
-    double baseFrameIntervalEmaNs = 0.0;
-    uint32_t baseFrameSamples = 0;
-    uint32_t outlierSpikeStreak = 0;
-    uint32_t activeMult = 0;
-    uint32_t batchRemaining = 0;
-    float lastCapFps = 0.0f;
-    bool lastFromVulkan = false;
-
-    std::array<float, 120> frameTimesMs {};
-    size_t frameTimeHead = 0;
-    size_t frameTimeCount = 0;
-} g_fgSub;
-
-std::atomic<DWORD> g_fgGameThreadId { 0 };
-std::atomic<uint64_t> g_fgEpoch { 0 };
-std::atomic<uint64_t> g_lastFgVkOutputNs { 0 };
-std::atomic<bool> g_fgSubframeActive { false };
-
-uint32_t ActiveSubframeMultiplier()
-{
-    const int mode = std::clamp(Config::Instance()->FramerateLimitFgSubframeMode.value_or_default(), 0, 2);
-    if (mode == 0)
-        return 0;
-
-    auto& state = State::Instance();
-    if (state.activeFgOutput != FGOutput::XeFG && state.activeFgOutput != FGOutput::FSRFG &&
-        state.activeFgOutput != FGOutput::DLSSG)
-    {
-        return 0;
-    }
-
-    auto fg = state.CurrentFG();
-    if (fg == nullptr || !fg->IsActive() || fg->IsPaused())
-        return 0;
-
-    const uint32_t mult = static_cast<uint32_t>(fg->GetInterpolatedFrameCount()) + 1u;
-    const uint32_t minMult = (mode >= 2) ? 2u : 3u;
-    return (mult >= minMult) ? mult : 0u;
-}
-
-HANDLE GetFgWakeEvent()
-{
-    static HANDLE s_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    return s_event;
-}
-
-void ResetFgSubframePacingLocked(bool resetEstimator)
-{
-    g_fgSub.nextTargetNs = 0;
-    g_fgSub.lastOutputEdgeNs = 0;
-    g_fgSub.lastEntryNs = 0;
-    g_fgSub.batchDeadlineEndNs = 0;
-    g_fgSub.batchRemaining = 0;
-    if (resetEstimator)
-    {
-        g_fgSub.lastGamePresentNs = 0;
-        g_fgSub.baseFrameIntervalEmaNs = 0.0;
-        g_fgSub.baseFrameSamples = 0;
-        g_fgSub.outlierSpikeStreak = 0;
-    }
-    if (g_fgSubframeActive.exchange(false, std::memory_order_release))
-    {
-        if (HANDLE ev = GetFgWakeEvent())
-            SetEvent(ev);
-    }
-}
-
-void ResetFgSubframeLocked()
-{
-    ResetFgSubframePacingLocked(true);
-    g_fgSub.activeMult = 0;
-    g_fgSub.lastCapFps = 0.0f;
-}
-
 void PushFrameTimeMs(std::array<float, 120>& ring, size_t& head, size_t& count, uint64_t prevNs, uint64_t curNs)
 {
     if (prevNs == 0 || curNs <= prevNs)
@@ -439,52 +356,6 @@ void CopyRingFrameTimes(const std::array<float, 120>& ring, size_t head, size_t 
     outCount = static_cast<int>(available);
     outMinMs = minV;
     outMaxMs = maxV;
-}
-
-uint64_t ComputeRingJitterUs(const std::array<float, 120>& ring, size_t head, size_t count, uint64_t intervalNs)
-{
-    const size_t available = std::min(count, size_t(60));
-    if (available < 8)
-        return 0;
-
-    const size_t cap = ring.size();
-    const size_t start = (head + cap - available) % cap;
-    double refMs = intervalNs > 0 ? static_cast<double>(intervalNs) / 1e6 : 0.0;
-    if (refMs <= 0.0)
-    {
-        double sum = 0.0;
-        for (size_t i = 0; i < available; ++i)
-            sum += ring[(start + i) % cap];
-        refMs = sum / static_cast<double>(available);
-    }
-    if (refMs <= 0.1)
-        return 0;
-
-    double vals[60] {};
-    size_t n = 0;
-    double sum = 0.0;
-    for (size_t i = 0; i < available; ++i)
-    {
-        const double v = ring[(start + i) % cap];
-        // Ignore pause/hitch outliers when computing steady-state cadence jitter
-        if (v > refMs * 0.5 && v < refMs * 1.5)
-        {
-            vals[n++] = v;
-            sum += v;
-        }
-    }
-    if (n < 6)
-        return 0;
-
-    const double mean = sum / static_cast<double>(n);
-    double sqSum = 0.0;
-    for (size_t i = 0; i < n; ++i)
-    {
-        const double d = vals[i] - mean;
-        sqSum += d * d;
-    }
-    const double stdMs = std::sqrt(sqSum / static_cast<double>(n));
-    return static_cast<uint64_t>(std::llround(stdMs * 1000.0));
 }
 
 uint64_t ComputeIntervalNs(bool fgActive)
@@ -792,99 +663,21 @@ void UpdateGamescopeDetectorLocked(uint64_t blockNs)
     }
 }
 
-void UpdateTimerOvershootEma(int64_t requestedSleepNs, int64_t actualSleepNs, int64_t overshootReserve)
+void UpdateTimerOvershootEma(int64_t requestedSleepNs, int64_t actualSleepNs)
 {
     const int64_t sampleOvershoot =
         (actualSleepNs > requestedSleepNs)
             ? std::clamp<int64_t>(actualSleepNs - requestedSleepNs, 0, 1'500'000)
             : 0;
-    int64_t ema = overshootReserve;
-    ema = (sampleOvershoot > ema) ? ((ema * 3 + sampleOvershoot) / 4) : ((ema * 19 + sampleOvershoot) / 20);
-    g_timerOvershootEmaNs.store(std::clamp<int64_t>(ema, 25'000, 750'000), std::memory_order_relaxed);
-}
-
-int SleepStaggerUntilNs(uint64_t deadlineNs, uint64_t startEpoch)
-{
-    int status = 0;
-    auto shouldAbort = [&]() -> bool
+    int64_t cur = g_timerOvershootEmaNs.load(std::memory_order_relaxed);
+    for (;;)
     {
-        if (State::Instance().isShuttingDown || !g_fgSubframeActive.load(std::memory_order_acquire))
-            return true;
-
-        const uint64_t curEpoch = g_fgEpoch.load(std::memory_order_acquire);
-        return curEpoch >= startEpoch && (curEpoch - startEpoch) >= 2ULL;
-    };
-
-    static PFN_NtWaitForSingleObject pfnNtWaitForSingleObject = []() -> PFN_NtWaitForSingleObject
-    {
-        HMODULE hNtdll = GetModuleHandleW(L"ntdll.dll");
-        return hNtdll ? reinterpret_cast<PFN_NtWaitForSingleObject>(GetProcAddress(hNtdll, "NtWaitForSingleObject"))
-                      : nullptr;
-    }();
-    const HANDLE wakeEvent = GetFgWakeEvent();
-
-    while (!shouldAbort())
-    {
-        int64_t nowTicks = 0;
-        const uint64_t now = Util::GetTimestampAndQpc(nowTicks);
-        if (now >= deadlineNs)
+        const int64_t next = std::clamp<int64_t>(
+            (sampleOvershoot > cur) ? ((cur * 3 + sampleOvershoot) / 4) : ((cur * 19 + sampleOvershoot) / 20),
+            25'000, 750'000);
+        if (g_timerOvershootEmaNs.compare_exchange_weak(cur, next, std::memory_order_relaxed))
             break;
-
-        const int64_t remaining = static_cast<int64_t>(deadlineNs - now);
-        const int64_t overshootReserve = g_timerOvershootEmaNs.load(std::memory_order_relaxed);
-        const int64_t tailNs = ComputeSleepTailNs(overshootReserve);
-
-        if (remaining <= tailNs + 1'000)
-        {
-            const int64_t deltaTicks = static_cast<int64_t>(Util::NsToQpc(static_cast<uint64_t>(remaining)));
-            const int64_t targetTicks = nowTicks + deltaTicks;
-            LARGE_INTEGER qpcNow;
-            while (deltaTicks > 0 && QueryPerformanceCounter(&qpcNow) && qpcNow.QuadPart < targetTicks && !shouldAbort())
-                FL_CPU_PAUSE();
-            break;
-        }
-
-        const int64_t requestedSleepNs = remaining - tailNs;
-        if (wakeEvent != nullptr && pfnNtWaitForSingleObject != nullptr)
-        {
-            ResetEvent(wakeEvent);
-            std::atomic_thread_fence(std::memory_order_seq_cst);
-            if (shouldAbort())
-                break;
-
-            constexpr NTSTATUS kStatusTimeout = 0x00000102L;
-            LARGE_INTEGER dueTime;
-            dueTime.QuadPart = -(requestedSleepNs / 100);
-            const uint64_t timerStart = Util::GetTimestamp();
-            const NTSTATUS waitRes = pfnNtWaitForSingleObject(wakeEvent, FALSE, &dueTime);
-            if (waitRes == kStatusTimeout)
-            {
-                const int64_t actualSleepNs = static_cast<int64_t>(Util::GetTimestamp() - timerStart);
-                UpdateTimerOvershootEma(requestedSleepNs, actualSleepNs, overshootReserve);
-            }
-            else if (waitRes < 0)
-            {
-                status = 1;
-                break;
-            }
-        }
-        else
-        {
-            const int64_t chunkSleepNs = std::min<int64_t>(requestedSleepNs, 3'500'000);
-            const uint64_t timerStart = Util::GetTimestamp();
-            status = TimerSleep(chunkSleepNs / 100);
-            if (status != 0)
-                break;
-
-            if (!shouldAbort())
-            {
-                const int64_t actualSleepNs = static_cast<int64_t>(Util::GetTimestamp() - timerStart);
-                UpdateTimerOvershootEma(chunkSleepNs, actualSleepNs, overshootReserve);
-            }
-        }
     }
-
-    return status;
 }
 
 void UpdatePllPhaseLocked(uint64_t& anchorNs, uint64_t sampleNs, uint64_t periodNs)
@@ -988,7 +781,7 @@ int FrameLimit::sleepUntilNs(uint64_t deadlineNs)
     const int64_t overshootReserve = g_timerOvershootEmaNs.load(std::memory_order_relaxed);
     const int64_t tailNs = ComputeSleepTailNs(overshootReserve);
 
-    if (totalNs <= tailNs + 1000)
+    if (totalNs <= tailNs + 250'000)
     {
         const int64_t deltaTicks = static_cast<int64_t>(Util::NsToQpc(static_cast<uint64_t>(totalNs)));
         return deltaTicks > 0 ? BusywaitUntilTicks(startTicks + deltaTicks) : 0;
@@ -1002,7 +795,7 @@ int FrameLimit::sleepUntilNs(uint64_t deadlineNs)
     const int64_t actualSleepNs = static_cast<int64_t>(afterTimer - timerStart);
 
     if (status == 0)
-        UpdateTimerOvershootEma(requestedSleepNs, actualSleepNs, overshootReserve);
+        UpdateTimerOvershootEma(requestedSleepNs, actualSleepNs);
 
     // Fine-grained busy wait completes the remaining sub-millisecond precision to exact deadline using raw QPC ticks
     if (afterTimer < deadlineNs)
@@ -1166,225 +959,115 @@ void FrameLimit::recordPresentDuration(uint64_t presentDurationNs)
     UpdateGamescopeDetectorLocked(presentDurationNs);
 }
 
-void FrameLimit::onFgGamePresentStart()
+void FrameLimit::shutdown() { FgVirtualVsync::Shutdown(); }
+
+void FrameLimit::ensureHighResTimerResolution() { EnsureHighResTimerResolution(); }
+
+void FrameLimit::syncPacerThreadPriority(bool enable) { SyncPacerThreadPriority(enable); }
+
+void FrameLimit::getVBlankState(bool& outLocked, uint64_t& outRefreshPeriodNs)
 {
-    const uint64_t now = Util::GetTimestamp();
-    g_fgGameThreadId.store(GetCurrentThreadId(), std::memory_order_relaxed);
-    g_fgEpoch.fetch_add(1ULL, std::memory_order_seq_cst);
-
-    {
-        std::scoped_lock lock(g_fgSubMutex);
-        if (g_fgSub.lastGamePresentNs > 0 && now > g_fgSub.lastGamePresentNs)
-        {
-            const uint64_t dt = now - g_fgSub.lastGamePresentNs;
-            if (dt > 500'000'000ULL)
-            {
-                g_fgSub.baseFrameIntervalEmaNs = 0.0;
-                g_fgSub.baseFrameSamples = 0;
-                g_fgSub.outlierSpikeStreak = 0;
-            }
-            else if (dt >= 1'000'000ULL && dt <= 250'000'000ULL)
-            {
-                const double dtF = static_cast<double>(dt);
-                if (g_fgSub.baseFrameIntervalEmaNs <= 0.0)
-                {
-                    g_fgSub.baseFrameIntervalEmaNs = dtF;
-                    g_fgSub.outlierSpikeStreak = 0;
-                }
-                else if (g_fgSub.baseFrameSamples >= 4 && dtF > g_fgSub.baseFrameIntervalEmaNs * 2.5)
-                {
-                    // Ignore transient spikes so a single hitch cannot inflate uncapped stagger into queue stalls
-                    if (++g_fgSub.outlierSpikeStreak >= 3)
-                    {
-                        g_fgSub.baseFrameIntervalEmaNs = 0.25 * dtF + 0.75 * g_fgSub.baseFrameIntervalEmaNs;
-                        g_fgSub.outlierSpikeStreak = 0;
-                    }
-                }
-                else
-                {
-                    g_fgSub.outlierSpikeStreak = 0;
-                    // Adapt downward rapidly when GPU load lightens; rise conservatively to prevent feedback ratcheting
-                    const double alpha = (dtF < g_fgSub.baseFrameIntervalEmaNs) ? 0.30 : 0.12;
-                    g_fgSub.baseFrameIntervalEmaNs =
-                        alpha * dtF + (1.0 - alpha) * g_fgSub.baseFrameIntervalEmaNs;
-                }
-                if (g_fgSub.baseFrameSamples < 1000)
-                    ++g_fgSub.baseFrameSamples;
-            }
-        }
-        g_fgSub.lastGamePresentNs = now;
-    }
-
-    if (g_fgSubframeActive.load(std::memory_order_acquire))
-    {
-        if (HANDLE ev = GetFgWakeEvent())
-            SetEvent(ev);
-    }
+    std::scoped_lock lock(g_pllMutex);
+    outLocked = g_pll.vblankLocked;
+    outRefreshPeriodNs = g_pll.refreshPeriodNs;
 }
 
-void FrameLimit::onFgOutputPresent(bool fromVulkan, bool hwVsync)
+uint64_t FrameLimit::convertQpcToDisplayTimeNs(uint64_t targetQpcNs, uint64_t maxAheadNs)
 {
-    if (fromVulkan)
+    if (targetQpcNs == 0)
+        return 0;
+
+    std::scoped_lock lock(g_pllMutex);
+    const bool hasMonotonicTiming = g_pll.displayTimingActive || g_pll.presentTimingExtActive;
+    if (!hasMonotonicTiming || !g_pll.displayClockCalibrated)
+        return 0;
+
+    const int64_t converted = static_cast<int64_t>(targetQpcNs) + g_pll.qpcToDisplayOffsetNs;
+    if (converted <= 0)
+        return 0;
+
+    const uint64_t desiredDisplay = static_cast<uint64_t>(converted);
+    if (g_pll.lastDisplayTimingNs > 0)
     {
-        g_lastFgVkOutputNs.store(Util::GetTimestamp(), std::memory_order_relaxed);
+        if (desiredDisplay < g_pll.lastDisplayTimingNs ||
+            (desiredDisplay - g_pll.lastDisplayTimingNs) > maxAheadNs)
+        {
+            return 0;
+        }
     }
     else
     {
-        const uint64_t lastVk = g_lastFgVkOutputNs.load(std::memory_order_relaxed);
-        const uint64_t nowCheck = Util::GetTimestamp();
-        if (lastVk > 0 && nowCheck >= lastVk && (nowCheck - lastVk) < 2'000'000'000ULL)
-            return;
-    }
-
-    const uint32_t mult = ActiveSubframeMultiplier();
-    const float capFps = targetFps();
-    if (mult == 0)
-    {
-        if (g_fgSubframeActive.load(std::memory_order_relaxed))
+        const int64_t nowDisp = static_cast<int64_t>(Util::GetTimestamp()) + g_pll.qpcToDisplayOffsetNs;
+        if (nowDisp <= 0 || desiredDisplay < static_cast<uint64_t>(nowDisp) ||
+            (desiredDisplay - static_cast<uint64_t>(nowDisp)) > maxAheadNs)
         {
-            std::scoped_lock lock(g_fgSubMutex);
-            ResetFgSubframeLocked();
-        }
-        return;
-    }
-
-    uint64_t deadlineNs = 0;
-    const uint64_t startEpoch = g_fgEpoch.load(std::memory_order_acquire);
-    const DWORD curTid = GetCurrentThreadId();
-    const DWORD gameTid = g_fgGameThreadId.load(std::memory_order_relaxed);
-    const bool separatePresentThread = (gameTid != 0 && curTid != gameTid);
-
-    {
-        std::scoped_lock lock(g_fgSubMutex);
-        const uint64_t now = Util::GetTimestamp();
-
-        const bool wasCapped = g_fgSub.lastCapFps > 0.0f;
-        const bool isCapped = capFps > 0.0f;
-        const bool capChanged =
-            (wasCapped != isCapped) ||
-            (isCapped && std::abs(capFps - g_fgSub.lastCapFps) > std::max(1.0f, g_fgSub.lastCapFps * 0.05f));
-        const bool multOrSourceChanged =
-            (g_fgSub.activeMult != 0 && (g_fgSub.activeMult != mult || g_fgSub.lastFromVulkan != fromVulkan));
-
-        if (capChanged || multOrSourceChanged)
-        {
-            // Wipe stale capped EMA when disabling the limit so old frame times never stall uncapped presents
-            ResetFgSubframePacingLocked(wasCapped && !isCapped);
-        }
-
-        g_fgSub.activeMult = mult;
-        g_fgSub.lastCapFps = capFps;
-        g_fgSub.lastFromVulkan = fromVulkan;
-
-        double targetSubNs = 0.0;
-        if (isCapped)
-        {
-            targetSubNs = std::clamp(1'000'000'000.0 / static_cast<double>(capFps), 100'000.0, 100'000'000.0);
-        }
-        else if (g_fgSub.baseFrameSamples >= 4 && g_fgSub.baseFrameIntervalEmaNs > 0.0)
-        {
-            // Uncapped / VRR mode: pace generated subframes evenly across the measured base frame interval
-            targetSubNs =
-                std::clamp(g_fgSub.baseFrameIntervalEmaNs / static_cast<double>(mult), 100'000.0, 100'000'000.0);
-        }
-
-        if (targetSubNs <= 0.0 || !separatePresentThread)
-        {
-            ResetFgSubframePacingLocked(false);
-            return;
-        }
-
-        g_fgSubframeActive.store(true, std::memory_order_release);
-
-        if (hwVsync)
-        {
-            g_fgSub.nextTargetNs = 0;
-            g_fgSub.batchDeadlineEndNs = 0;
-            g_fgSub.batchRemaining = 0;
-            g_fgSub.lastEntryNs = now;
-        }
-        else if (isCapped)
-        {
-            // Stay strictly faster than the primary cap (50-150us headroom) so Virtual VSync never steals
-            // pacing from AntiLag/Reflex/FrameLimit or undershoots the configured FPS limit
-            const double marginNs = std::clamp(targetSubNs * 0.008, 50'000.0, 150'000.0);
-            const double pacedSubNs = std::max(100'000.0, targetSubNs - marginNs);
-            const uint64_t stepNs =
-                std::min<uint64_t>(static_cast<uint64_t>(std::llround(pacedSubNs)), 50'000'000ULL);
-
-            if (g_fgSub.nextTargetNs > now && (g_fgSub.nextTargetNs - now) <= stepNs * 2)
-                deadlineNs = std::min(g_fgSub.nextTargetNs, now + stepNs);
-            else
-                g_fgSub.nextTargetNs = now;
-
-            const uint64_t effectiveEdge = (deadlineNs > now) ? deadlineNs : now;
-            g_fgSub.nextTargetNs = effectiveEdge + stepNs;
-            g_fgSub.lastEntryNs = now;
-        }
-        else
-        {
-            // Uncapped VRR mode: only space subframes 1..mult-1 within each batch with 8% safety slack;
-            // never hold back subframe 0 of a new batch so presenter pacing cannot backpressure o_FGSCPresent
-            const uint64_t stepNs = std::clamp<uint64_t>(static_cast<uint64_t>(std::llround(targetSubNs * 0.92)),
-                                                         100'000ULL, 46'000'000ULL);
-            const bool batchTimedOut =
-                (g_fgSub.batchDeadlineEndNs > 0 && now >= g_fgSub.batchDeadlineEndNs) ||
-                (g_fgSub.lastEntryNs > 0 && now > g_fgSub.lastEntryNs &&
-                 (now - g_fgSub.lastEntryNs) > (stepNs * 3) / 2);
-
-            if (g_fgSub.batchRemaining == 0 || batchTimedOut)
-            {
-                deadlineNs = 0;
-                g_fgSub.batchRemaining = mult - 1u;
-                g_fgSub.nextTargetNs = now + stepNs;
-                g_fgSub.batchDeadlineEndNs = now + stepNs * mult;
-            }
-            else
-            {
-                --g_fgSub.batchRemaining;
-                if (g_fgSub.nextTargetNs > now && (g_fgSub.nextTargetNs - now) <= stepNs * 2)
-                    deadlineNs = std::min(g_fgSub.nextTargetNs, now + stepNs);
-
-                if (g_fgSub.batchRemaining > 0)
-                {
-                    const uint64_t effectiveEdge = (deadlineNs > now) ? deadlineNs : now;
-                    g_fgSub.nextTargetNs = effectiveEdge + stepNs;
-                }
-                else
-                {
-                    g_fgSub.nextTargetNs = 0;
-                }
-            }
-            g_fgSub.lastEntryNs = now;
+            return 0;
         }
     }
 
-    if (deadlineNs > 0)
-    {
-        if (const int res = SleepStaggerUntilNs(deadlineNs, startEpoch); res != 0)
-        {
-            static bool errorLogged = false;
-            if (!errorLogged)
-            {
-                LOG_ERROR("FG virtual vsync sleep failed: {}", res);
-                errorLogged = true;
-            }
-        }
-    }
-
-    {
-        std::scoped_lock lock(g_fgSubMutex);
-        const uint64_t edgeNow = Util::GetTimestamp();
-        PushFrameTimeMs(g_fgSub.frameTimesMs, g_fgSub.frameTimeHead, g_fgSub.frameTimeCount, g_fgSub.lastOutputEdgeNs,
-                        edgeNow);
-        g_fgSub.lastOutputEdgeNs = edgeNow;
-    }
+    return desiredDisplay;
 }
 
-bool FrameLimit::isSubframePacingActive()
+uint64_t FrameLimit::computeHonestJitterUs(const float* ring, size_t cap, size_t head, size_t count,
+                                           uint64_t* outWorstSpikeUs)
 {
-    return ActiveSubframeMultiplier() > 0 && g_fgSubframeActive.load(std::memory_order_relaxed);
+    if (outWorstSpikeUs != nullptr)
+        *outWorstSpikeUs = 0;
+
+    if (ring == nullptr || cap == 0)
+        return 0;
+
+    const size_t available = std::min({ count, cap, size_t(60) });
+    if (available < 8)
+        return 0;
+
+    const size_t start = (head + cap - available) % cap;
+    double vals[60] {};
+    double sorted[60] {};
+    size_t n = 0;
+    double sum = 0.0;
+    for (size_t i = 0; i < available; ++i)
+    {
+        const double v = ring[(start + i) % cap];
+        // Exclude only unphysical values and >250ms loading/alt-tab pauses so bursts & spikes are never hidden
+        if (v > 0.05 && v < 250.0)
+        {
+            vals[n] = v;
+            sorted[n] = v;
+            sum += v;
+            ++n;
+        }
+    }
+    if (n < 6)
+        return 0;
+
+    std::sort(sorted, sorted + n);
+    const double medianMs = sorted[n / 2];
+    const double mean = sum / static_cast<double>(n);
+    double sqSum = 0.0;
+    double worstAbsDevMs = 0.0;
+    for (size_t i = 0; i < n; ++i)
+    {
+        const double d = vals[i] - mean;
+        sqSum += d * d;
+        worstAbsDevMs = std::max(worstAbsDevMs, std::abs(vals[i] - medianMs));
+    }
+    const double stdMs = std::sqrt(sqSum / static_cast<double>(n));
+    if (outWorstSpikeUs != nullptr)
+        *outWorstSpikeUs = static_cast<uint64_t>(std::llround(worstAbsDevMs * 1000.0));
+    return static_cast<uint64_t>(std::llround(stdMs * 1000.0));
 }
+
+void FrameLimit::onFgGamePresentStart() { FgVirtualVsync::onGamePresentStart(); }
+
+void FrameLimit::onFgGamePresentEnd(uint32_t actualFramesPresented, uint64_t presentBlockNs)
+{
+    FgVirtualVsync::onGamePresentEnd(actualFramesPresented, presentBlockNs);
+}
+
+void FrameLimit::recordFgGameWaitNs(uint64_t waitNs) { FgVirtualVsync::recordGameWaitNs(waitNs); }
+
+bool FrameLimit::isSubframePacingActive() { return FgVirtualVsync::isActive(); }
 
 float FrameLimit::targetFps()
 {
@@ -1899,16 +1582,8 @@ void FrameLimit::getRecentFrameTimes(float* outMs, int maxCount, int& outCount, 
     if (outMs == nullptr || maxCount <= 0)
         return;
 
-    if (isSubframePacingActive())
-    {
-        std::scoped_lock lock(g_fgSubMutex);
-        if (g_fgSub.frameTimeCount > 2)
-        {
-            CopyRingFrameTimes(g_fgSub.frameTimesMs, g_fgSub.frameTimeHead, g_fgSub.frameTimeCount, outMs, maxCount,
-                               outCount, outMinMs, outMaxMs);
-            return;
-        }
-    }
+    if (FgVirtualVsync::getRecentFrameTimes(outMs, maxCount, outCount, outMinMs, outMaxMs))
+        return;
 
     std::scoped_lock lock(g_pacerMutex);
     CopyRingFrameTimes(g_pacer.frameTimesMs, g_pacer.frameTimeHead, g_pacer.frameTimeCount, outMs, maxCount, outCount,
@@ -1931,27 +1606,28 @@ FrameLimit::SyncStats FrameLimit::getStats()
         stats.lastGpuWorkUs = static_cast<uint64_t>(g_pll.gpuLatencyEmaNs / 1000.0);
         stats.lastPresentMarginUs = g_pll.lastPresentMarginNs / 1000ULL;
     }
-    const uint64_t intervalNs = g_activeIntervalNs.load(std::memory_order_relaxed);
     {
         std::scoped_lock lock(g_pacerMutex);
         stats.lastCpuWorkUs = static_cast<uint64_t>(g_pacer.cpuWorkEmaNs / 1000.0);
         stats.lastGpuJitterUs = static_cast<uint64_t>(g_pacer.gpuJitterEmaNs / 1000.0);
         stats.lastPacingJitterUs =
-            ComputeRingJitterUs(g_pacer.frameTimesMs, g_pacer.frameTimeHead, g_pacer.frameTimeCount, intervalNs);
+            computeHonestJitterUs(g_pacer.frameTimesMs.data(), g_pacer.frameTimesMs.size(), g_pacer.frameTimeHead,
+                                  g_pacer.frameTimeCount, &stats.lastPacingWorstSpikeUs);
         stats.simStartActive = g_pacer.simStartActive;
         stats.earlyAcquireActive = g_pacer.earlyAcquireActive;
         stats.gpuSyncActive = g_pacer.gpuSyncActive;
         stats.gpuSyncStrict = g_pacer.gpuSyncStrict;
     }
     {
-        std::scoped_lock lock(g_fgSubMutex);
-        const uint32_t liveMult = ActiveSubframeMultiplier();
-        stats.fgSubframePacingActive = isSubframePacingActive();
-        stats.fgSubframeMultiplier = liveMult > 0 ? liveMult : g_fgSub.activeMult;
-        if (stats.fgSubframePacingActive && g_fgSub.frameTimeCount > 8)
+        const auto fgStats = FgVirtualVsync::getStats();
+        stats.fgSubframePacingActive = fgStats.active;
+        stats.fgSubframeMultiplier = fgStats.multiplier;
+        stats.fgSubframeHwScheduled = fgStats.hwScheduled;
+        stats.fgSubframeScanoutMeasured = fgStats.scanoutMeasured;
+        if (fgStats.active)
         {
-            stats.lastPacingJitterUs =
-                ComputeRingJitterUs(g_fgSub.frameTimesMs, g_fgSub.frameTimeHead, g_fgSub.frameTimeCount, 0);
+            stats.lastPacingJitterUs = fgStats.jitterUs;
+            stats.lastPacingWorstSpikeUs = fgStats.worstSpikeUs;
         }
     }
     if (stats.lastGpuWorkUs == 0)

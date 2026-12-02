@@ -45,6 +45,7 @@ class VulkanFrameSync
     {
         VkDevice device = VK_NULL_HANDLE;
         VkSwapchainKHR swapchain = VK_NULL_HANDLE;
+        VkPresentModeKHR creationPresentMode = VK_PRESENT_MODE_FIFO_KHR;
         VkPresentModeKHR presentMode = VK_PRESENT_MODE_FIFO_KHR;
 
         PFN_vkWaitForPresentKHR waitForPresent = nullptr;
@@ -131,15 +132,21 @@ class VulkanFrameSync
 
     static void PrepareSwapchainCreate(VkDevice device, VkSwapchainCreateInfoKHR& localCreateInfo,
                                        const VkSwapchainCreateInfoKHR*& pCreateInfo, bool& outAddedPresentTimingBit,
-                                       uint32_t& outSupportedStageMask);
+                                       uint32_t& outSupportedStageMask, bool& outSupportsAbsoluteTime);
     static void OnSwapchainCreated(VkDevice device, VkSwapchainKHR swapchain, VkPresentModeKHR presentMode,
                                    VkSwapchainKHR oldSwapchain, bool presentTimingEnabled = false,
-                                   uint32_t supportedPresentStages = 0);
+                                   uint32_t supportedPresentStages = 0, bool supportsAbsoluteTime = false);
     static void OnSwapchainDestroyed(VkDevice device, VkSwapchainKHR swapchain);
+
+    static VkPresentModeKHR GetEffectivePresentMode(const VkPresentInfoKHR* pPresentInfo,
+                                                    VkPresentModeKHR fallback = VK_PRESENT_MODE_IMMEDIATE_KHR);
 
     static void SyncGpu(VkQueue queue, const VkPresentInfoKHR* pPresentInfo, int syncDepth);
     static void PreparePresent(VkPresentInfoKHR* pPresentInfo, bool fgPresent, bool dxgiBacked, PresentScope& scope);
-    static void PostPresent(const PresentScope& scope, VkResult presentResult, uint64_t submitNs);
+    static void PrepareFgPresent(VkPresentInfoKHR* pPresentInfo, uint64_t targetPresentQpcNs, bool& outHwScheduled,
+                                 PresentScope& scope);
+    static void PostPresent(const PresentScope& scope, VkResult presentResult, uint64_t submitNs,
+                            bool fgPresent = false);
 
     static void Shutdown(bool canJoinThreads);
 };

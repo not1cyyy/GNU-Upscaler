@@ -17,6 +17,7 @@
 #include <fsr4/FSR4DriverProviderVk.h>
 #include <fsr4/FSR4Models.h>
 
+#include <misc/FgVirtualVsync.h>
 #include <misc/FrameLimit.h>
 #include <misc/VulkanFrameSync.h>
 #include <misc/DeferredRelease.h>
@@ -123,34 +124,92 @@ static bool FromFGOutput(void* returnAddress)
     return state.optiSlInterposer != nullptr && state.IsOptiStreamlineModule(Util::GetCallerModule(returnAddress));
 }
 
-static std::atomic<bool> _dxgiSwapchainVsync { false };
-static std::atomic<bool> _vkSwapchainVsync { false };
-
-static bool IsFifoPresentMode(VkPresentModeKHR mode)
+static FgPresentMode ToFgPresentMode(VkPresentModeKHR mode)
 {
-    return mode == VK_PRESENT_MODE_FIFO_KHR || mode == VK_PRESENT_MODE_FIFO_RELAXED_KHR ||
-           mode == VK_PRESENT_MODE_FIFO_LATEST_READY_KHR;
+    if (mode == VK_PRESENT_MODE_FIFO_KHR)
+        return FgPresentMode::FifoStrict;
+    if (mode == VK_PRESENT_MODE_FIFO_RELAXED_KHR || mode == VK_PRESENT_MODE_FIFO_LATEST_READY_KHR)
+        return FgPresentMode::FifoRelaxedOrLatestReady;
+    return FgPresentMode::ImmediateOrMailbox;
+}
+
+static VkResult FGOutputCreateSwapchain(VkDevice device, const VkSwapchainCreateInfoKHR* pCreateInfo,
+                                        const VkAllocationCallbacks* pAllocator, VkSwapchainKHR* pSwapchain)
+{
+    if (o_CreateSwapchainKHR == nullptr)
+        return VK_ERROR_INITIALIZATION_FAILED;
+
+    if (pCreateInfo == nullptr || pSwapchain == nullptr)
+        return o_CreateSwapchainKHR(device, pCreateInfo, pAllocator, pSwapchain);
+
+    VkSwapchainCreateInfoKHR localCreateInfo = *pCreateInfo;
+    const VkSwapchainCreateInfoKHR* createInfoPtr = pCreateInfo;
+    bool addedPresentTimingBit = false;
+    uint32_t supportedPresentStages = 0;
+    bool supportsAbsoluteTime = false;
+
+    if (!State::Instance().vulkanSkipHooks && device != VK_NULL_HANDLE)
+    {
+        VulkanFrameSync::PrepareSwapchainCreate(device, localCreateInfo, createInfoPtr, addedPresentTimingBit,
+                                                supportedPresentStages, supportsAbsoluteTime);
+    }
+
+    VkResult res = o_CreateSwapchainKHR(device, createInfoPtr, pAllocator, pSwapchain);
+    if (res != VK_SUCCESS && addedPresentTimingBit && createInfoPtr == &localCreateInfo)
+    {
+        LOG_WARN("FGOutputCreateSwapchain failed with VK_SWAPCHAIN_CREATE_PRESENT_TIMING_BIT_EXT, retrying without it");
+        localCreateInfo.flags &= ~VK_SWAPCHAIN_CREATE_PRESENT_TIMING_BIT_EXT;
+        addedPresentTimingBit = false;
+        res = o_CreateSwapchainKHR(device, createInfoPtr, pAllocator, pSwapchain);
+    }
+
+    if (res == VK_SUCCESS && !State::Instance().vulkanSkipHooks && device != VK_NULL_HANDLE &&
+        *pSwapchain != VK_NULL_HANDLE)
+    {
+        const bool presentTimingEnabled = (createInfoPtr->flags & VK_SWAPCHAIN_CREATE_PRESENT_TIMING_BIT_EXT) != 0;
+        VulkanFrameSync::OnSwapchainCreated(device, *pSwapchain, createInfoPtr->presentMode,
+                                            createInfoPtr->oldSwapchain, presentTimingEnabled,
+                                            supportedPresentStages, supportsAbsoluteTime);
+        FgVirtualVsync::setVulkanOutputOwned(true);
+    }
+
+    return res;
+}
+
+static void FGOutputDestroySwapchain(VkDevice device, VkSwapchainKHR swapchain, const VkAllocationCallbacks* pAllocator)
+{
+    if (swapchain != VK_NULL_HANDLE)
+        VulkanFrameSync::OnSwapchainDestroyed(device, swapchain);
+
+    if (o_DestroySwapchainKHR != nullptr)
+        o_DestroySwapchainKHR(device, swapchain, pAllocator);
 }
 
 // FG outputs present the real and the generated frames through this
 static VkResult FGOutputQueuePresent(VkQueue queue, const VkPresentInfoKHR* pPresentInfo)
 {
     MenuCommon::FGOutputPresent();
-    if (pPresentInfo != nullptr && pPresentInfo->swapchainCount == 1)
-    {
-        for (auto next = static_cast<const VkBaseInStructure*>(pPresentInfo->pNext); next != nullptr; next = next->pNext)
-        {
-            if (next->sType == VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODE_INFO_EXT)
-            {
-                const auto* modeInfo = reinterpret_cast<const VkSwapchainPresentModeInfoEXT*>(next);
-                if (modeInfo->swapchainCount == 1 && modeInfo->pPresentModes != nullptr)
-                    _vkSwapchainVsync.store(IsFifoPresentMode(modeInfo->pPresentModes[0]), std::memory_order_relaxed);
-                break;
-            }
-        }
-        FrameLimit::onFgOutputPresent(true, _vkSwapchainVsync.load(std::memory_order_relaxed));
-    }
-    return o_QueuePresentKHR(queue, pPresentInfo);
+    if (o_QueuePresentKHR == nullptr)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    if (pPresentInfo == nullptr || pPresentInfo->swapchainCount != 1)
+        return o_QueuePresentKHR(queue, pPresentInfo);
+
+    VkPresentInfoKHR localPresentInfo = *pPresentInfo;
+    const auto presentMode = ToFgPresentMode(VulkanFrameSync::GetEffectivePresentMode(&localPresentInfo));
+    auto fgPlan = FgVirtualVsync::planOutputPresent(true, presentMode);
+
+    const uint64_t schedTargetNs = (fgPlan.active && !fgPlan.forceCpuWait) ? fgPlan.deadlineNs : 0ULL;
+    VulkanFrameSync::PresentScope fgScope {};
+    VulkanFrameSync::PrepareFgPresent(&localPresentInfo, schedTargetNs, fgPlan.hwScheduled, fgScope);
+
+    if (fgPlan.active && fgPlan.deadlineNs > 0 && !fgPlan.hwScheduled)
+        FgVirtualVsync::sleepForPlan(fgPlan);
+
+    const uint64_t submitNs = Util::GetTimestamp();
+    const VkResult res = o_QueuePresentKHR(queue, &localPresentInfo);
+    VulkanFrameSync::PostPresent(fgScope, res, submitNs, true);
+    FgVirtualVsync::onOutputPresentEnd(fgPlan, res == VK_SUCCESS || res == VK_SUBOPTIMAL_KHR);
+    return res;
 }
 
 // The present has no device, the handles are matched on their own like the menu's
@@ -1001,33 +1060,30 @@ static VkResult hkvkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* pPres
         FrameLimit::markVulkanPresent();
 
     const bool dxgiPacingActive = dxgiBacked && FrameLimit::hasRecentDxgiPresent();
+    const bool fgOutputInVulkan =
+        dxgiBacked && localPresentInfo.swapchainCount == 1 && (dx12FgActive || FgVirtualVsync::isActive());
     const bool limitActive =
         !dx12FgActive && !dxgiPacingActive && !State::Instance().reflexLimitsFps && !InputCommon::can_limit_fps();
     const bool gpuSyncEnabled = !dx12FgActive && !fgActive && !dxgiBacked && FrameLimit::activeGpuSyncDepth(false) >= 0;
     const bool trackFrameSync =
-        !fgPresent && !dx12FgActive &&
+        !fgPresent && !dx12FgActive && !fgOutputInVulkan &&
         (FrameLimit::targetFps() > 0.0f || Config::Instance()->FramerateLimitMaxInFlight.value_or_default() > 0 ||
          FrameLimit::isGpuSyncActive());
 
-    if (dxgiBacked && localPresentInfo.swapchainCount == 1)
+    FgPresentPlan fgPlan {};
+    VulkanFrameSync::PresentScope fgOutputScope {};
+    if (fgOutputInVulkan)
     {
-        if (dx12FgActive || FrameLimit::isSubframePacingActive())
-        {
-            for (auto next = static_cast<const VkBaseInStructure*>(localPresentInfo.pNext); next != nullptr;
-                 next = next->pNext)
-            {
-                if (next->sType == VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODE_INFO_EXT)
-                {
-                    const auto* modeInfo = reinterpret_cast<const VkSwapchainPresentModeInfoEXT*>(next);
-                    if (modeInfo->swapchainCount == 1 && modeInfo->pPresentModes != nullptr)
-                        _dxgiSwapchainVsync.store(IsFifoPresentMode(modeInfo->pPresentModes[0]),
-                                                  std::memory_order_relaxed);
-                    break;
-                }
-            }
-            FrameLimit::onFgOutputPresent(true, _dxgiSwapchainVsync.load(std::memory_order_relaxed));
-        }
+        const auto presentMode = ToFgPresentMode(VulkanFrameSync::GetEffectivePresentMode(&localPresentInfo));
+        fgPlan = FgVirtualVsync::planOutputPresent(true, presentMode);
+        const uint64_t schedTargetNs = (fgPlan.active && !fgPlan.forceCpuWait) ? fgPlan.deadlineNs : 0ULL;
+        VulkanFrameSync::PrepareFgPresent(&localPresentInfo, schedTargetNs, fgPlan.hwScheduled, fgOutputScope);
+        if (fgPlan.active && fgPlan.deadlineNs > 0 && !fgPlan.hwScheduled)
+            FgVirtualVsync::sleepForPlan(fgPlan);
     }
+
+    if (!dxgiBacked && !fgActive && (!fgPresent || State::Instance().activeFgOutput == FGOutput::NoFG))
+        FgVirtualVsync::onGameInactive();
 
     if (!dxgiBacked)
         FrameLimit::markCpuWorkEnd();
@@ -1068,22 +1124,35 @@ static VkResult hkvkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* pPres
     // original call
     ScopedVulkanCreatingSC scopedVulkanCreatingSC {};
     VkResult result;
-    const uint64_t submitNs = (trackFrameSync || State::Instance().isGamescopeActive) ? Util::GetTimestamp() : 0ULL;
+    const uint64_t submitNs =
+        (trackFrameSync || fgOutputInVulkan || State::Instance().isGamescopeActive) ? Util::GetTimestamp() : 0ULL;
 
     if (fgPresent)
     {
+        uint64_t fgPresentStartNs = 0;
         if (fgActive)
+        {
+            fgPresentStartNs = Util::GetTimestamp();
             FrameLimit::onFgGamePresentStart();
+        }
         ScopedFGCall fgCall {};
         const auto fgPresentStart = Util::MillisecondsNow();
         result = fg->QueuePresent(queue, &localPresentInfo);
         State::Instance().lastFGPresentMs = Util::MillisecondsNow() - fgPresentStart;
+        if (fgActive)
+            FrameLimit::onFgGamePresentEnd(0, Util::GetTimestamp() - fgPresentStartNs);
     }
     else
     {
         result = o_QueuePresentKHR(queue, &localPresentInfo);
         if (State::Instance().isGamescopeActive && submitNs > 0)
             FrameLimit::recordPresentDuration(Util::GetTimestamp() - submitNs);
+    }
+
+    if (fgOutputInVulkan)
+    {
+        VulkanFrameSync::PostPresent(fgOutputScope, result, submitNs, true);
+        FgVirtualVsync::onOutputPresentEnd(fgPlan, result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR);
     }
 
     if (trackFrameSync)
@@ -1106,7 +1175,7 @@ static VkResult hkvkCreateSwapchainKHR(VkDevice device, const VkSwapchainCreateI
                                        const VkAllocationCallbacks* pAllocator, VkSwapchainKHR* pSwapchain)
 {
     if (FromFGOutput(_ReturnAddress()))
-        return o_CreateSwapchainKHR(device, pCreateInfo, pAllocator, pSwapchain);
+        return FGOutputCreateSwapchain(device, pCreateInfo, pAllocator, pSwapchain);
 
     LOG_FUNC();
 
@@ -1153,29 +1222,55 @@ static VkResult hkvkCreateSwapchainKHR(VkDevice device, const VkSwapchainCreateI
         }
     }
 
-    // Give VKD3D-Proton swapchains enough images for unlocked 3x+ XeFG bursts to avoid mid-batch acquire stalls
+    // Give VKD3D-Proton swapchains enough images for unlocked 3x+ MFG bursts to avoid mid-batch acquire stalls
     uint32_t originalMinImageCount = pCreateInfo != nullptr ? pCreateInfo->minImageCount : 0;
     bool boostedMinImageCount = false;
+    const auto fgOut = State::Instance().activeFgOutput;
     if (pCreateInfo != nullptr && dxgiBacked && !State::Instance().vulkanSkipHooks && _PD != VK_NULL_HANDLE &&
-        State::Instance().activeFgOutput == FGOutput::XeFG)
+        (fgOut == FGOutput::XeFG || fgOut == FGOutput::DLSSG || fgOut == FGOutput::FSRFG))
     {
-        VkSurfaceCapabilitiesKHR surfaceCaps {};
-        if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(_PD, pCreateInfo->surface, &surfaceCaps) == VK_SUCCESS)
+        uint32_t targetMult = 2u;
+        if (auto curFg = State::Instance().CurrentFG(); curFg != nullptr)
         {
-            const uint32_t capMax =
-                surfaceCaps.maxImageCount > 0 ? std::min<uint32_t>(surfaceCaps.maxImageCount, 6u) : 6u;
-            const uint32_t targetImages = std::clamp<uint32_t>(5u, surfaceCaps.minImageCount, std::max(capMax, surfaceCaps.minImageCount));
-            if (targetImages > pCreateInfo->minImageCount)
+            targetMult = static_cast<uint32_t>(curFg->GetInterpolatedFrameCount()) + 1u;
+        }
+        else if (fgOut == FGOutput::XeFG)
+        {
+            const int cfgCount = Config::Instance()->FGXeFGOverrideInterpolationCount.value_or(
+                Config::Instance()->FGXeFGInterpolationCount.value_or_default());
+            if (cfgCount > 1)
+                targetMult = static_cast<uint32_t>(cfgCount) + 1u;
+        }
+        else if (fgOut == FGOutput::DLSSG)
+        {
+            const int cfgCount = Config::Instance()->FGDLSSGOverrideInterpolationCount.value_or(
+                Config::Instance()->FGDLSSGInterpolationCount.value_or_default());
+            if (cfgCount > 1)
+                targetMult = static_cast<uint32_t>(cfgCount) + 1u;
+        }
+
+        if (targetMult >= 3u)
+        {
+            VkSurfaceCapabilitiesKHR surfaceCaps {};
+            if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(_PD, pCreateInfo->surface, &surfaceCaps) == VK_SUCCESS)
             {
-                if (pCreateInfo != &localCreateInfo)
+                const uint32_t desired = targetMult + 1u;
+                const uint32_t capMax =
+                    surfaceCaps.maxImageCount > 0 ? std::min<uint32_t>(surfaceCaps.maxImageCount, 12u) : 12u;
+                const uint32_t targetImages = std::clamp<uint32_t>(
+                    desired, surfaceCaps.minImageCount, std::max(capMax, surfaceCaps.minImageCount));
+                if (targetImages > pCreateInfo->minImageCount)
                 {
-                    localCreateInfo = *pCreateInfo;
-                    pCreateInfo = &localCreateInfo;
+                    if (pCreateInfo != &localCreateInfo)
+                    {
+                        localCreateInfo = *pCreateInfo;
+                        pCreateInfo = &localCreateInfo;
+                    }
+                    localCreateInfo.minImageCount = targetImages;
+                    boostedMinImageCount = true;
+                    LOG_INFO("MFG Vulkan swapchain minImageCount ({}x): {} -> {}", targetMult,
+                             originalMinImageCount, localCreateInfo.minImageCount);
                 }
-                localCreateInfo.minImageCount = targetImages;
-                boostedMinImageCount = true;
-                LOG_INFO("XeFG Vulkan swapchain minImageCount: {} -> {}", originalMinImageCount,
-                         localCreateInfo.minImageCount);
             }
         }
     }
@@ -1280,6 +1375,7 @@ static VkResult hkvkCreateSwapchainKHR(VkDevice device, const VkSwapchainCreateI
     bool fgSwapchain = false;
     bool addedPresentTimingBit = false;
     uint32_t supportedPresentStages = 0;
+    bool supportsAbsoluteTime = false;
     {
         ScopedSkipSpoofingGlobal skipSpoofingGlobal {};
         auto fg = State::Instance().currentVkFG;
@@ -1307,22 +1403,23 @@ static VkResult hkvkCreateSwapchainKHR(VkDevice device, const VkSwapchainCreateI
             if (pCreateInfo != nullptr && !State::Instance().vulkanSkipHooks && device != VK_NULL_HANDLE)
             {
                 VulkanFrameSync::PrepareSwapchainCreate(device, localCreateInfo, pCreateInfo, addedPresentTimingBit,
-                                                        supportedPresentStages);
+                                                        supportedPresentStages, supportsAbsoluteTime);
             }
 
             result = o_CreateSwapchainKHR(device, pCreateInfo, pAllocator, pSwapchain);
-            if (result != VK_SUCCESS && addedPresentTimingBit && pCreateInfo == &localCreateInfo)
-            {
-                LOG_WARN("CreateSwapchainKHR failed with VK_SWAPCHAIN_CREATE_PRESENT_TIMING_BIT_EXT, retrying without it");
-                localCreateInfo.flags &= ~VK_SWAPCHAIN_CREATE_PRESENT_TIMING_BIT_EXT;
-                addedPresentTimingBit = false;
-                result = o_CreateSwapchainKHR(device, pCreateInfo, pAllocator, pSwapchain);
-            }
             if (result != VK_SUCCESS && boostedMinImageCount && pCreateInfo == &localCreateInfo)
             {
                 LOG_WARN("CreateSwapchainKHR failed with minImageCount={}, retrying original {}",
                          localCreateInfo.minImageCount, originalMinImageCount);
                 localCreateInfo.minImageCount = originalMinImageCount;
+                boostedMinImageCount = false;
+                result = o_CreateSwapchainKHR(device, pCreateInfo, pAllocator, pSwapchain);
+            }
+            if (result != VK_SUCCESS && addedPresentTimingBit && pCreateInfo == &localCreateInfo)
+            {
+                LOG_WARN("CreateSwapchainKHR failed with VK_SWAPCHAIN_CREATE_PRESENT_TIMING_BIT_EXT, retrying without it");
+                localCreateInfo.flags &= ~VK_SWAPCHAIN_CREATE_PRESENT_TIMING_BIT_EXT;
+                addedPresentTimingBit = false;
                 result = o_CreateSwapchainKHR(device, pCreateInfo, pAllocator, pSwapchain);
             }
         }
@@ -1334,12 +1431,11 @@ static VkResult hkvkCreateSwapchainKHR(VkDevice device, const VkSwapchainCreateI
     if (result == VK_SUCCESS && !fgSwapchain && device != VK_NULL_HANDLE && pCreateInfo != nullptr &&
         *pSwapchain != VK_NULL_HANDLE && !State::Instance().vulkanSkipHooks)
     {
-        if (dxgiBacked)
-            _dxgiSwapchainVsync.store(IsFifoPresentMode(pCreateInfo->presentMode), std::memory_order_relaxed);
-
         const bool presentTimingEnabled = (pCreateInfo->flags & VK_SWAPCHAIN_CREATE_PRESENT_TIMING_BIT_EXT) != 0;
         VulkanFrameSync::OnSwapchainCreated(device, *pSwapchain, pCreateInfo->presentMode, pCreateInfo->oldSwapchain,
-                                            presentTimingEnabled, supportedPresentStages);
+                                            presentTimingEnabled, supportedPresentStages, supportsAbsoluteTime);
+        if (dxgiBacked)
+            FgVirtualVsync::setVulkanOutputOwned(true);
     }
 
     if (result == VK_SUCCESS && device != VK_NULL_HANDLE && pCreateInfo != nullptr && *pSwapchain != VK_NULL_HANDLE &&
@@ -1355,7 +1451,6 @@ static VkResult hkvkCreateSwapchainKHR(VkDevice device, const VkSwapchainCreateI
         LOG_DEBUG("_device captured: {0:X}", (UINT64) _device);
 
         _gameSwapchain = *pSwapchain;
-        _vkSwapchainVsync.store(IsFifoPresentMode(pCreateInfo->presentMode), std::memory_order_relaxed);
 
         if (Config::Instance()->OverlayMenu.value_or_default())
         {
@@ -1373,10 +1468,15 @@ VALIDATE_HOOK(hkvkDestroySwapchainKHR, PFN_vkDestroySwapchainKHR)
 static void hkvkDestroySwapchainKHR(VkDevice device, VkSwapchainKHR swapchain, const VkAllocationCallbacks* pAllocator)
 {
     // Forgotten first on every path, the game's swapchain can reuse the handle
-    if ((swapchain != VK_NULL_HANDLE && ForgetPassThroughSwapchain(device, swapchain)) ||
-        FromFGOutput(_ReturnAddress()))
+    if (swapchain != VK_NULL_HANDLE && ForgetPassThroughSwapchain(device, swapchain))
     {
         o_DestroySwapchainKHR(device, swapchain, pAllocator);
+        return;
+    }
+
+    if (FromFGOutput(_ReturnAddress()))
+    {
+        FGOutputDestroySwapchain(device, swapchain, pAllocator);
         return;
     }
 
@@ -1737,10 +1837,10 @@ PFN_vkVoidFunction VulkanHooks::GetInstanceProcAddr(VkInstance instance, const c
 PFN_vkVoidFunction VulkanHooks::OriginalSwapchainFunction(const char* pName)
 {
     if (std::strcmp(pName, "vkCreateSwapchainKHR") == 0)
-        return (PFN_vkVoidFunction) o_CreateSwapchainKHR;
+        return o_CreateSwapchainKHR != nullptr ? (PFN_vkVoidFunction) FGOutputCreateSwapchain : nullptr;
 
     if (std::strcmp(pName, "vkDestroySwapchainKHR") == 0)
-        return (PFN_vkVoidFunction) o_DestroySwapchainKHR;
+        return o_DestroySwapchainKHR != nullptr ? (PFN_vkVoidFunction) FGOutputDestroySwapchain : nullptr;
 
     if (std::strcmp(pName, "vkGetSwapchainImagesKHR") == 0)
         return (PFN_vkVoidFunction) o_GetSwapchainImagesKHR;

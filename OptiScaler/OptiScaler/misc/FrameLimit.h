@@ -23,6 +23,8 @@ class FrameLimit
         bool earlyAcquireActive = false;
         bool gamescopeLimiterDetected = false;
         bool fgSubframePacingActive = false;
+        bool fgSubframeHwScheduled = false;
+        bool fgSubframeScanoutMeasured = false;
         bool gpuSyncActive = false;
         bool gpuSyncStrict = false;
         bool calibratedTimestampsActive = false;
@@ -34,9 +36,18 @@ class FrameLimit
         uint64_t lastGpuWorkUs = 0;
         uint64_t lastGpuJitterUs = 0;
         uint64_t lastPacingJitterUs = 0;
+        uint64_t lastPacingWorstSpikeUs = 0;
         uint64_t lastPresentMarginUs = 0;
         uint64_t lastTimerOvershootUs = 0;
     };
+
+    static void shutdown();
+    static void ensureHighResTimerResolution();
+    static void syncPacerThreadPriority(bool enable);
+    static void getVBlankState(bool& outLocked, uint64_t& outRefreshPeriodNs);
+    static uint64_t convertQpcToDisplayTimeNs(uint64_t targetQpcNs, uint64_t maxAheadNs);
+    static uint64_t computeHonestJitterUs(const float* ring, size_t cap, size_t head, size_t count,
+                                          uint64_t* outWorstSpikeUs = nullptr);
 
     static int sleepDurationNs(int64_t ns);
     static int sleepUntilNs(uint64_t deadlineNs);
@@ -49,7 +60,8 @@ class FrameLimit
     static void recordPresentDuration(uint64_t presentDurationNs);
 
     static void onFgGamePresentStart();
-    static void onFgOutputPresent(bool fromVulkan = false, bool hwVsync = false);
+    static void onFgGamePresentEnd(uint32_t actualFramesPresented = 0, uint64_t presentBlockNs = 0);
+    static void recordFgGameWaitNs(uint64_t waitNs);
     static bool isSubframePacingActive();
 
     static void markCpuWorkEnd();

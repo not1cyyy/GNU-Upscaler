@@ -14,6 +14,7 @@
 #include <hudfix/Hudfix_Dx12.h>
 #include <resource_tracking/ResTrack_Dx12.h>
 
+#include <misc/FgVirtualVsync.h>
 #include <misc/FrameLimit.h>
 
 #include <misc/IdentifyGpu.h>
@@ -1558,11 +1559,20 @@ HRESULT FGHooks::FGPresent(IDXGISwapChain* This, UINT SyncInterval, UINT Flags,
     void* xefgContext = nullptr;
     uint64_t xefgFrameId = 0;
 
-    if (willPresent && fgFeatureActive &&
+    const bool fgVirtualVsyncTracked =
+        willPresent && fgFeatureActive &&
         (state.activeFgOutput == FGOutput::XeFG || state.activeFgOutput == FGOutput::FSRFG ||
-         state.activeFgOutput == FGOutput::DLSSG))
+         state.activeFgOutput == FGOutput::DLSSG);
+    uint64_t fgPresentStartNs = 0;
+
+    if (fgVirtualVsyncTracked)
     {
+        fgPresentStartNs = Util::GetTimestamp();
         FrameLimit::onFgGamePresentStart();
+    }
+    else if (willPresent && !fgFeatureActive)
+    {
+        FgVirtualVsync::onGameInactive();
     }
 
     if (auto fg = state.currentFG; willPresent && fg != nullptr &&
@@ -1589,6 +1599,7 @@ HRESULT FGHooks::FGPresent(IDXGISwapChain* This, UINT SyncInterval, UINT Flags,
     if (gameQueue != nullptr)
         InputCommon::fg_game_present(gameQueue, true, frameMultiplier);
 
+    uint32_t actualPresented = 0;
     // How many frames XeFG sends to its presenter for the batch it marked in this present
     if (xefgContext != nullptr && XeFGProxy::GetLastPresentStatus() != nullptr)
     {
@@ -1597,8 +1608,16 @@ HRESULT FGHooks::FGPresent(IDXGISwapChain* This, UINT SyncInterval, UINT Flags,
         if (XeFGProxy::GetLastPresentStatus()((xefg_swapchain_handle_t) xefgContext, &status) ==
             XEFG_SWAPCHAIN_RESULT_SUCCESS)
         {
+            actualPresented = status.framesPresented;
             InputCommon::xefg_present_status(xefgFrameId, status.framesPresented);
         }
+    }
+
+    if (fgVirtualVsyncTracked)
+    {
+        const uint64_t blockNs =
+            (fgPresentStartNs > 0) ? (Util::GetTimestamp() - fgPresentStartNs) : 0ULL;
+        FrameLimit::onFgGamePresentEnd(actualPresented, blockNs);
     }
 
     if (result == S_OK)

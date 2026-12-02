@@ -16,6 +16,7 @@
 #include <menu/menu_overlay_dx.h>
 #include <wrapped/wrapped_factory.h>
 
+#include <misc/FgVirtualVsync.h>
 #include <misc/FrameLimit.h>
 #include <misc/DeferredRelease.h>
 
@@ -567,7 +568,7 @@ struct DxSwapchainGpuSync
 };
 
 static void RecordDxgiFrameStats(IDXGISwapChain* swapChain, HWND hwnd, UINT syncInterval, uint64_t submitNs,
-                                 WrappedIDXGISwapChain4::PresentCache* cache)
+                                 WrappedIDXGISwapChain4::PresentCache* cache, bool fgActive)
 {
     if (swapChain == nullptr)
         return;
@@ -588,6 +589,8 @@ static void RecordDxgiFrameStats(IDXGISwapChain* swapChain, HWND hwnd, UINT sync
             const int hz = Util::GetActiveRefreshRate(hwnd);
             const uint64_t refreshNs = hz > 0 ? (1'000'000'000ULL / static_cast<uint64_t>(hz)) : 0ULL;
             FrameLimit::recordScanoutTimestamp(submitNs, syncNs, refreshNs, 0, syncInterval > 0, false);
+            if (fgActive && syncInterval > 0 && syncNs > 0)
+                FgVirtualVsync::recordScanoutSample(syncNs);
         }
     }
 }
@@ -657,14 +660,6 @@ static HRESULT LocalPresent(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT 
             return pSwapChain->Present(SyncInterval, Flags);
         else
             return ((IDXGISwapChain1*) pSwapChain)->Present1(SyncInterval, Flags, pPresentParameters);
-    }
-
-    // This lock will delay/prevent release of buffers while present is ongoing
-    std::shared_lock<std::shared_mutex> dx11wDx12PresentLock(Dx11wDx12Sync::PresentResizeMutex(), std::defer_lock);
-    if (State::Instance().swapchainInteropApi == SwapchainInteropApi::Dx11wDx12 &&
-        State::Instance().activeFgOutput == FGOutput::XeFG)
-    {
-        dx11wDx12PresentLock.lock();
     }
 
     LOG_DEBUG("{}", State::Instance().frameCount);
@@ -920,6 +915,31 @@ static HRESULT LocalPresent(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT 
         LOG_DEBUG("Final SyncInterval: {}", SyncInterval);
     }
 
+    FgPresentPlan fgPlan {};
+    if (willPresent && isCurrent)
+    {
+        if (State::Instance().activeFgOutput == FGOutput::NoFG)
+        {
+            FgVirtualVsync::onGameInactive();
+        }
+        else
+        {
+            const FgPresentMode mode =
+                (SyncInterval > 0) ? FgPresentMode::FifoStrict : FgPresentMode::ImmediateOrMailbox;
+            fgPlan = FgVirtualVsync::planOutputPresent(false, mode);
+            if (fgPlan.active && fgPlan.deadlineNs > 0 && !fgPlan.hwScheduled)
+                FgVirtualVsync::sleepForPlan(fgPlan);
+        }
+    }
+
+    // Acquire resize mutex AFTER Virtual VSync sleep so window resizes are never blocked on subframe pacing
+    std::shared_lock<std::shared_mutex> dx11wDx12PresentLock(Dx11wDx12Sync::PresentResizeMutex(), std::defer_lock);
+    if (State::Instance().swapchainInteropApi == SwapchainInteropApi::Dx11wDx12 &&
+        State::Instance().activeFgOutput == FGOutput::XeFG)
+    {
+        dx11wDx12PresentLock.lock();
+    }
+
     ID3D12CommandQueue* fgPresentQueue = nullptr;
     uint32_t fgFrameMultiplier = 1;
 
@@ -936,9 +956,6 @@ static HRESULT LocalPresent(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT 
 
         // Draw overlay
         MenuOverlayDx::Present(pSwapChain, SyncInterval, Flags, pPresentParameters, pDevice, hWnd, isUWP);
-
-        if (isCurrent)
-            FrameLimit::onFgOutputPresent(false, SyncInterval > 0);
 
         if (State::Instance().activeFgOutput == FGOutput::FSRFG || State::Instance().activeFgOutput == FGOutput::XeFG)
         {
@@ -997,8 +1014,10 @@ static HRESULT LocalPresent(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT 
     else
         presentResult = ((IDXGISwapChain1*) pSwapChain)->Present1(SyncInterval, Flags, pPresentParameters);
 
-    if ((shouldLimit || gpuSyncDepth >= 0) && SUCCEEDED(presentResult))
-        RecordDxgiFrameStats(pSwapChain, hWnd, SyncInterval, submitNs, cache);
+    if ((shouldLimit || gpuSyncDepth >= 0 || fgPlan.active) && SUCCEEDED(presentResult))
+        RecordDxgiFrameStats(pSwapChain, hWnd, SyncInterval, submitNs, cache, fgPlan.active);
+
+    FgVirtualVsync::onOutputPresentEnd(fgPlan, SUCCEEDED(presentResult));
 
     if (shouldLimit)
         FrameLimit::postPresent(false);
