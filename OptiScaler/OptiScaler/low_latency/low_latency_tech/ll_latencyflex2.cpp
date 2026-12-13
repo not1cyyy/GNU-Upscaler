@@ -1,8 +1,6 @@
 #include "pch.h"
 #include "ll_latencyflex2.h"
 
-#include <shaders/reproject/CameraLatch.h>
-
 void LatencyFlex2::notify_out_of_band(ID3D12CommandQueue* queue)
 {
     // Remembered for LatencyFleX 2 that may only start later
@@ -107,7 +105,7 @@ void LatencyFlex2::sleep(std::optional<uint32_t> frame_id)
         apply_sleep_mode();
 
     // A warp that follows the game camera needs the camera of this frame before the frame ahead of it is presented
-    lfx2::Context::set_queue_lead(is_enabled() ? CameraLatch::getInstance().frameLeadNs() : 0);
+    lfx2::Context::set_queue_lead(0);
 
     lfx2->sleep();
 }

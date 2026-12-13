@@ -1817,8 +1817,7 @@ void FSRFG_Dx12::CreateObjects(ID3D12Device* InDevice)
             }
 
             _fgCommandAllocator[i]->SetName(std::format(L"_fgCommandAllocator[{}]", i).c_str());
-            if (CheckForRealObject(__FUNCTION__, _fgCommandAllocator[i], (IUnknown**) &allocator))
-                _fgCommandAllocator[i] = allocator;
+            ReplaceWithRealObject(__FUNCTION__, _fgCommandAllocator[i]);
 
             result = InDevice->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, _fgCommandAllocator[i], NULL,
                                                  IID_PPV_ARGS(&_fgCommandList[i]));
@@ -1828,8 +1827,7 @@ void FSRFG_Dx12::CreateObjects(ID3D12Device* InDevice)
                 break;
             }
             _fgCommandList[i]->SetName(std::format(L"_fgCommandList[{}]", i).c_str());
-            if (CheckForRealObject(__FUNCTION__, _fgCommandList[i], (IUnknown**) &cmdList))
-                _fgCommandList[i] = cmdList;
+            ReplaceWithRealObject(__FUNCTION__, _fgCommandList[i]);
 
             result = _fgCommandList[i]->Close();
             if (result != S_OK)

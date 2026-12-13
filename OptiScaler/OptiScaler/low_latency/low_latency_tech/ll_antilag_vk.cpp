@@ -26,7 +26,8 @@ void AntiLagVk::update(VkAntiLagStageAMD stage, std::optional<uint64_t> frame_id
     // AntiLag Vulkan doesn't support FG. It's disabled while frames are generated.
     auto& state = State::Instance();
     auto fg = state.CurrentFG();
-    const bool generatingFrames = state.DlssgDetectedInterpolationCount() > 0 || (fg != nullptr && fg->IsGenerating());
+    const bool generatingFrames =
+        state.dlssgDetectedInterpolationCount > 0 || (fg != nullptr && fg->IsActive() && !fg->IsPaused());
     const bool enabled = is_enabled() && !generatingFrames;
     VkAntiLagDataAMD antiLagData = {};
     antiLagData.sType = VK_STRUCTURE_TYPE_ANTI_LAG_DATA_AMD;

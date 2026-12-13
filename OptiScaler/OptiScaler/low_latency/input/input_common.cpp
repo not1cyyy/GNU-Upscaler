@@ -1055,34 +1055,8 @@ bool InputCommon::get_timing_data(TimingData& timingDataOut)
     //    return processFrameReport(results->frameReport[63]);
     //}
 
-    if (activeOutput == LowLatencyMode::LatencyFlex2 || activeOutput == LowLatencyMode::Reflex)
+    auto processFrameReport = [&](const FrameReport& frameReport) -> bool
     {
-        NV_LATENCY_RESULT_PARAMS results {};
-        results.version = NV_LATENCY_RESULT_PARAMS_VER;
-
-        // Newest last, all zero until the output has enough frames
-        if (output_latency(&results) && results.frameReport[NVAPI_BUFFER_SIZE - 1].frameID != 0 &&
-            processFrameReport(*(const FrameReport*) &results.frameReport[NVAPI_BUFFER_SIZE - 1]))
-        {
-            return true;
-        }
-    }
-
-    {
-        size_t maxIdx = 0;
-        uint64_t maxID = frame_reports[0].frameID;
-        for (size_t i = 1; i < FRAME_REPORTS_BUFFER_SIZE; i++)
-        {
-            if (frame_reports[i].frameID > maxID)
-            {
-                maxID = frame_reports[i].frameID;
-                maxIdx = i;
-            }
-        }
-
-        auto highestValidId = (NVAPI_BUFFER_SIZE + maxIdx) % FRAME_REPORTS_BUFFER_SIZE;
-        auto& frameReport = frame_reports[highestValidId]; // grab last one
-
         uint64_t start = UINT64_MAX;
         uint64_t end = 0;
 
@@ -1121,6 +1095,37 @@ bool InputCommon::get_timing_data(TimingData& timingDataOut)
 
         return true;
     };
+
+    if (activeOutput == LowLatencyMode::LatencyFlex2 || activeOutput == LowLatencyMode::Reflex)
+    {
+        NV_LATENCY_RESULT_PARAMS results {};
+        results.version = NV_LATENCY_RESULT_PARAMS_VER;
+
+        // Newest last, all zero until the output has enough frames
+        if (output_latency(&results) && results.frameReport[NVAPI_BUFFER_SIZE - 1].frameID != 0 &&
+            processFrameReport(*(const FrameReport*) &results.frameReport[NVAPI_BUFFER_SIZE - 1]))
+        {
+            return true;
+        }
+    }
+
+    {
+        size_t maxIdx = 0;
+        uint64_t maxID = frame_reports[0].frameID;
+        for (size_t i = 1; i < FRAME_REPORTS_BUFFER_SIZE; i++)
+        {
+            if (frame_reports[i].frameID > maxID)
+            {
+                maxID = frame_reports[i].frameID;
+                maxIdx = i;
+            }
+        }
+
+        auto highestValidId = (NVAPI_BUFFER_SIZE + maxIdx) % FRAME_REPORTS_BUFFER_SIZE;
+        auto& frameReport = frame_reports[highestValidId]; // grab last one
+
+        return processFrameReport(frameReport);
+    }
 
     return false;
 }

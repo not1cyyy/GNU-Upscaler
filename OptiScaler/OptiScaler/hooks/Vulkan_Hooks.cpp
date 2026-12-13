@@ -1160,6 +1160,27 @@ static VkResult hkvkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* pPres
     // dxvk/vkd3d-proton presents are handled by the DXGI swapchain
     const bool dxgiBacked = IsDxgiBackedCaller(_ReturnAddress());
 
+    if (!dxgiBacked)
+    {
+        State::Instance().swapchainApi = Vulkan;
+
+        // Tick feature to let it know if it's frozen
+        if (auto currentFeature = State::Instance().currentFeature; currentFeature != nullptr)
+        {
+            if (auto currentFg = State::Instance().CurrentFG(); currentFg != nullptr)
+                currentFeature->TickFrozenCheck(currentFg->GetInterpolatedFrameCount());
+            else
+                currentFeature->TickFrozenCheck();
+        }
+    }
+
+    // Ends the hudless search before the menu renders to the swapchain
+    if (!dxgiBacked)
+        Hudfix_Vk::PresentStart();
+
+    VkPresentInfoKHR localPresentInfo {};
+    memcpy(&localPresentInfo, pPresentInfo, sizeof(VkPresentInfoKHR));
+
     // dxvk/vkd3d-proton pick the present mode per present (VK_KHR/EXT_swapchain_maintenance1), a swapchain with a
     // forced mode only has that one. Copy the caller's pNext chain before VulkanFrameSync prepends timing structs.
     ChainCopy presentChain {};
@@ -1203,27 +1224,6 @@ static VkResult hkvkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* pPres
             }
         }
     }
-
-    if (!dxgiBacked)
-    {
-        State::Instance().swapchainApi = Vulkan;
-
-        // Tick feature to let it know if it's frozen
-        if (auto currentFeature = State::Instance().currentFeature; currentFeature != nullptr)
-        {
-            if (auto currentFg = State::Instance().CurrentFG(); currentFg != nullptr)
-                currentFeature->TickFrozenCheck(currentFg->GetInterpolatedFrameCount());
-            else
-                currentFeature->TickFrozenCheck();
-        }
-    }
-
-    // Ends the hudless search before the menu renders to the swapchain
-    if (!dxgiBacked)
-        Hudfix_Vk::PresentStart();
-
-    VkPresentInfoKHR localPresentInfo {};
-    memcpy(&localPresentInfo, pPresentInfo, sizeof(VkPresentInfoKHR));
 
     // render menu if needed
     if (!dxgiBacked && !MenuOverlayVk::QueuePresent(queue, &localPresentInfo))

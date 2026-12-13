@@ -3,6 +3,7 @@
 #include <upscalers/IFeature_Vk.h>
 
 #include "vk/ffx_api_vk.h"
+#include "nvsdk_ngx_vk.h"
 #include <proxies/FfxApi_Proxy.h>
 #include <shaders/auto_exposure/AE_Vk.h>
 #include <shaders/velocity_convert/VC_Vk.h>

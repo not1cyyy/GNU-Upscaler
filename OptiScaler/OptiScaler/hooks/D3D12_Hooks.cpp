@@ -2628,7 +2628,7 @@ static void HookToDevice(ID3D12Device* InDevice)
                 {
                     const auto& name = State::Instance().activeFgNvngxCustom;
                     LOG_INFO("Preloading custom DLSSG {} before RDR2 selects its rendering API", name);
-                    if (!CustomProviders::Load(name, CustomProviders::Kind::Dlssg))
+                    if (CustomProviders::LoadDll(name, CustomProviders::DlssgDllPath(name)) == nullptr)
                         LOG_ERROR("Custom DLSSG preload failed; check the provider path and restart the game");
                 }
             }

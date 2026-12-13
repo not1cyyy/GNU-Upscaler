@@ -1378,14 +1378,12 @@ void XeFG_Dx12::CreateObjects(ID3D12Device* InDevice)
             if (SUCCEEDED(InDevice->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
                                                          IID_PPV_ARGS(&_hudPostCommandAllocator[i]))))
             {
-                if (CheckForRealObject(__FUNCTION__, _hudPostCommandAllocator[i], (IUnknown**) &allocator))
-                    _hudPostCommandAllocator[i] = allocator;
+                ReplaceWithRealObject(__FUNCTION__, _hudPostCommandAllocator[i]);
 
                 if (SUCCEEDED(InDevice->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, _hudPostCommandAllocator[i],
                                                           NULL, IID_PPV_ARGS(&_hudPostCommandList[i]))))
                 {
-                    if (CheckForRealObject(__FUNCTION__, _hudPostCommandList[i], (IUnknown**) &cmdList))
-                        _hudPostCommandList[i] = cmdList;
+                    ReplaceWithRealObject(__FUNCTION__, _hudPostCommandList[i]);
 
                     if (FAILED(_hudPostCommandList[i]->Close()))
                     {
