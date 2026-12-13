@@ -301,7 +301,11 @@ NvAPI_Status InputReflex::Vulkan_Sleep(HANDLE vkDevice, NvU64 signalValue)
     if (!vkDevice)
         return NVAPI_INVALID_ARGUMENT;
 
-    auto result = InputCommon::sleep(vulkanContext, (IUnknown*) vkDevice);
+    bool own = FromOptiScaler(_ReturnAddress());
+    auto output = InputCommon::active_output();
+    bool sleepLimits = output == LowLatencyMode::FpsLimiter || output == LowLatencyMode::LatencyFlex;
+    auto& context = own && sleepLimits ? optiScalerVulkanContext : vulkanContext;
+    auto result = InputCommon::sleep(context, (IUnknown*) vkDevice);
 
     // The game waits for it whatever the output did
     if (vkSemaphore != VK_NULL_HANDLE)

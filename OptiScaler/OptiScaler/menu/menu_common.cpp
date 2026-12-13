@@ -7473,6 +7473,8 @@ void MenuCommon::RenderFramerateSettings(RenderMenuContext& ctx)
                 currentMethod = "Reflex";
             else if (activeOutput == LowLatencyMode::FpsLimiter)
                 currentMethod = "FPS Limiter";
+            else if (activeOutput == LowLatencyMode::LatencyFlex2)
+                currentMethod = "LatencyFleX 2";
             else
                 currentMethod = "XeLL";
         }
@@ -7784,6 +7786,7 @@ void MenuCommon::RenderLowLatencySettings(RenderMenuContext& ctx)
         { LowLatencyMode::AntiLagVk, "AntiLag Vk" },
         { LowLatencyMode::Reflex, "Reflex" },
         { LowLatencyMode::FpsLimiter, "FPS Limiter", "Only limits the FPS" },
+        { LowLatencyMode::LatencyFlex2, "LatencyFleX 2", "D3D12 and D3D11 on DXVK/vkd3d-proton" },
     };
 
     LowLatencyInput activeInput {};
@@ -8027,11 +8030,15 @@ void MenuCommon::RenderActiveImageSettings(RenderMenuContext& ctx)
                 selectedMode = 1;
             else if (currentShader == SharpenShader::DepthAware)
                 selectedMode = 2;
-            else if (currentShader == SharpenShader::LocalContrastDepthAware)
+            else if (currentShader == SharpenShader::DepthAwareDAS)
                 selectedMode = 3;
+            else if (currentShader == SharpenShader::BabaNeural)
+                selectedMode = 4;
+            else if (currentShader == SharpenShader::OptiSharpen)
+                selectedMode = 5;
         }
 
-        const char* sharpenModes[] = { "Upscaler's default", "RCAS", "Depth Aware (RCAS)", "Depth Aware (DAS)" };
+        const char* sharpenModes[] = { "Upscaler's default", "RCAS", "Depth Aware (RCAS)", "Depth Aware (DAS)", "Neural (BaBa)", "OptiSharpen" };
 
         if (ImGui::Combo("Method", &selectedMode, sharpenModes, IM_ARRAYSIZE(sharpenModes)))
         {
@@ -8047,7 +8054,11 @@ void MenuCommon::RenderActiveImageSettings(RenderMenuContext& ctx)
                 else if (selectedMode == 2)
                     Config::Instance()->SharpnessShader = SharpenShader::DepthAware;
                 else if (selectedMode == 3)
-                    Config::Instance()->SharpnessShader = SharpenShader::LocalContrastDepthAware;
+                    Config::Instance()->SharpnessShader = SharpenShader::DepthAwareDAS;
+                else if (selectedMode == 4)
+                    Config::Instance()->SharpnessShader = SharpenShader::BabaNeural;
+                else if (selectedMode == 5)
+                    Config::Instance()->SharpnessShader = SharpenShader::OptiSharpen;
             }
         }
 
@@ -10035,8 +10046,21 @@ void MenuCommon::RenderVsyncSettings(RenderMenuContext& ctx)
     auto& currentFeature = ctx.currentFeature;
     auto& menuResScale = ctx.menuResScale;
 
+    // If running D3D on DXVK/vkd3d-proton, let the user choose between Vulkan present mode (default) and DXGI V-Sync
+    const bool showVulkanPresentMode =
+        state.swapchainApi == Vulkan || (state.dxgiOnVulkan && config->VsyncThroughVulkan.value_or_default());
+
+    if (state.dxgiOnVulkan && state.swapchainApi != Vulkan)
+    {
+        bool throughVk = config->VsyncThroughVulkan.value_or_default();
+        if (ImGui::Checkbox("V-Sync Through Vulkan (DXVK/vkd3d-proton)", &throughVk))
+            config->VsyncThroughVulkan = throughVk;
+        ShowTooltip("When enabled, overrides the underlying Vulkan swapchain present mode live.\n"
+                    "Disable to use DXGI ForceVsync / Sync Interval instead.");
+    }
+
     // DX11 & DX12 -----------------------------
-    if (state.swapchainApi != Vulkan)
+    if (!showVulkanPresentMode)
     {
         // V-SYNC -----------------------------
         SectionTitle("V-Sync Settings");

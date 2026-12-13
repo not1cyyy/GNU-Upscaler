@@ -4,6 +4,7 @@
 
 #include <Util.h>
 #include <Config.h>
+#include <misc/CustomProviders.h>
 
 #include <magic_enum.hpp>
 
@@ -33,6 +34,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <memory>
 #include <type_traits>
 
@@ -1454,6 +1456,8 @@ static HRESULT hkD3D12CreateDevice(IUnknown* pAdapter, D3D_FEATURE_LEVEL Minimum
     LOG_DEBUG("Adapter: {:X}, Level: {:X}, Caller: {}", (size_t) pAdapter, (UINT) MinimumFeatureLevel,
               Util::WhoIsTheCaller(_ReturnAddress()));
 
+    Util::EnableD3D12FaultDiagnostics();
+
 #ifdef ENABLE_DEBUG_LAYER_DX12
     LOG_WARN("Debug layers active!");
     if (debugController == nullptr && D3D12GetDebugInterface(IID_PPV_ARGS(&debugController)) == S_OK)
@@ -1512,15 +1516,19 @@ static HRESULT hkD3D12CreateDevice(IUnknown* pAdapter, D3D_FEATURE_LEVEL Minimum
 
     HRESULT result;
     _creatingD3D12Device = true;
-    if (desc.VendorId == VendorId::Intel)
     {
-        ScopedSkipSpoofingThread skipSpoofingThread {};
-        result = o_D3D12CreateDevice(pAdapter, minLevel, riid, ppDevice);
-    }
-    else
-    {
-        ScopedCreatingD3DDevice skipCreatingD3DDevice {};
-        result = o_D3D12CreateDevice(pAdapter, minLevel, riid, ppDevice);
+        std::scoped_lock probeLock(IdentifyGpu::probeDeviceMutex);
+
+        if (desc.VendorId == VendorId::Intel)
+        {
+            ScopedSkipSpoofingThread skipSpoofingThread {};
+            result = o_D3D12CreateDevice(pAdapter, minLevel, riid, ppDevice);
+        }
+        else
+        {
+            ScopedCreatingD3DDevice skipCreatingD3DDevice {};
+            result = o_D3D12CreateDevice(pAdapter, minLevel, riid, ppDevice);
+        }
     }
     _creatingD3D12Device = false;
 
@@ -1623,6 +1631,8 @@ static HRESULT hkCreateDevice(ID3D12DeviceFactory* pFactory, IUnknown* pAdapter,
         return o_CreateDevice(pFactory, pAdapter, MinimumFeatureLevel, riid, ppDevice);
     }
 
+    Util::EnableD3D12FaultDiagnostics();
+
 #ifdef ENABLE_DEBUG_LAYER_DX12
     LOG_WARN("Debug layers active!");
     if (debugController == nullptr && D3D12GetDebugInterface(IID_PPV_ARGS(&debugController)) == S_OK)
@@ -1670,16 +1680,20 @@ static HRESULT hkCreateDevice(ID3D12DeviceFactory* pFactory, IUnknown* pAdapter,
     }
 
     HRESULT result;
-    if (desc.VendorId == VendorId::Intel)
     {
-        ScopedSkipSpoofingThread skipSpoofingThread {};
-        ScopedCreatingD3DDevice skipCreatingD3DDevice {};
-        result = o_CreateDevice(pFactory, pAdapter, minLevel, riid, ppDevice);
-    }
-    else
-    {
-        ScopedCreatingD3DDevice skipCreatingD3DDevice {};
-        result = o_CreateDevice(pFactory, pAdapter, minLevel, riid, ppDevice);
+        std::scoped_lock probeLock(IdentifyGpu::probeDeviceMutex);
+
+        if (desc.VendorId == VendorId::Intel)
+        {
+            ScopedSkipSpoofingThread skipSpoofingThread {};
+            ScopedCreatingD3DDevice skipCreatingD3DDevice {};
+            result = o_CreateDevice(pFactory, pAdapter, minLevel, riid, ppDevice);
+        }
+        else
+        {
+            ScopedCreatingD3DDevice skipCreatingD3DDevice {};
+            result = o_CreateDevice(pFactory, pAdapter, minLevel, riid, ppDevice);
+        }
     }
 
     LOG_DEBUG("o_D3D12CreateDevice result: {:X}", (UINT) result);
@@ -1992,7 +2006,9 @@ static HRESULT hkSetResidencyPriority(ID3D12Device1* This, UINT NumObjects, ID3D
         auto xefgModule = XeFGProxy::Module();
         auto xessModule = XeSSProxy::Module();
 
-        if (callerModule == xefgModule || callerModule == xessModule)
+        // The game's own XeFG too, Opti's copy is only loaded when used
+        if (callerModule == xefgModule || callerModule == xessModule ||
+            callerModule == KernelBaseProxy::GetModuleHandleW_()(L"libxess_fg.dll"))
         {
             LOG_WARN("SetResidencyPriority failed, faking success for xess/xefg");
             result = S_OK;
@@ -2601,7 +2617,24 @@ static void HookToDevice(ID3D12Device* InDevice)
     if (State::Instance().activeFgOutput == FGOutput::DLSSG && !State::Instance().creatingD3DDevice &&
         StreamlineProxy::LoadStreamline())
     {
-        StreamlineProxy::InitWithD3D12(InDevice);
+        // RDR2 probes D3D12 before starting its Vulkan renderer. slInit chooses an API for the lifetime of the process.
+        if (State::Instance().gameQuirks & GameQuirk::DeferStreamlineUntilRenderApi)
+        {
+            LOG_INFO("Deferring Streamline API selection for RDR2's D3D12 device");
+            if (State::Instance().activeFgNvngx == FGNvngxReplacement::Custom)
+            {
+                static std::atomic_bool preloadStarted { false };
+                if (!preloadStarted.exchange(true))
+                {
+                    const auto& name = State::Instance().activeFgNvngxCustom;
+                    LOG_INFO("Preloading custom DLSSG {} before RDR2 selects its rendering API", name);
+                    if (!CustomProviders::Load(name, CustomProviders::Kind::Dlssg))
+                        LOG_ERROR("Custom DLSSG preload failed; check the provider path and restart the game");
+                }
+            }
+        }
+        else
+            StreamlineProxy::InitWithD3D12(InDevice);
     }
 }
 

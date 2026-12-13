@@ -1,6 +1,8 @@
 #include "pch.h"
 #include "ll_antilag_vk.h"
 #include <hooks/Vulkan_Hooks.h>
+#include <State.h>
+#include <framegen/IFGFeature.h>
 
 // fakenvapi starts it without a device, its markers bring one
 bool AntiLagVk::init(IUnknown* pDevice)
@@ -21,7 +23,11 @@ void AntiLagVk::update(VkAntiLagStageAMD stage, std::optional<uint64_t> frame_id
     presentationInfo.stage = stage;
     presentationInfo.frameIndex = frame_id.value_or(0);
 
-    const bool enabled = is_enabled();
+    // AntiLag Vulkan doesn't support FG. It's disabled while frames are generated.
+    auto& state = State::Instance();
+    auto fg = state.CurrentFG();
+    const bool generatingFrames = state.DlssgDetectedInterpolationCount() > 0 || (fg != nullptr && fg->IsGenerating());
+    const bool enabled = is_enabled() && !generatingFrames;
     VkAntiLagDataAMD antiLagData = {};
     antiLagData.sType = VK_STRUCTURE_TYPE_ANTI_LAG_DATA_AMD;
     antiLagData.mode = enabled ? VK_ANTI_LAG_MODE_ON_AMD : VK_ANTI_LAG_MODE_OFF_AMD;

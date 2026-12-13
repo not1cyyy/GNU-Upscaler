@@ -6,6 +6,7 @@
 #include <proxies/FfxApi_Proxy.h>
 #include <shaders/auto_exposure/AE_Vk.h>
 #include <shaders/velocity_convert/VC_Vk.h>
+#include <shaders/color_clamp/CC_Vk.h>
 
 class FFXFeatureVk : public FFXFeature, public IFeature_Vk
 {
@@ -19,6 +20,11 @@ class FFXFeatureVk : public FFXFeature, public IFeature_Vk
     std::unique_ptr<AE_Vk> _autoExposure = nullptr;
     bool _customAutoExposure = false;
     std::unique_ptr<VelocityConvert_Vk> _velocityConvert = nullptr;
+
+    std::unique_ptr<ColorClamp_Vk> _colorClamp = nullptr;
+    NVSDK_NGX_Resource_VK _clampedColor {};
+
+    NVSDK_NGX_Resource_VK* ClampColorInput(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Resource_VK* InColor);
 
     // Last logged inputs of the driver provided FSR 4
     std::string _lastFsr4Inputs;

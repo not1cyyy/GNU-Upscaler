@@ -464,6 +464,7 @@ bool Config::Reload(std::filesystem::path iniPath)
         // Logging
         {
             LogToFile.set_from_config(readBool("Log", "LogToFile"));
+            LogD3D12Dred.set_from_config(readBool("Log", "D3D12DRED"));
             LogLevel.set_from_config(readInt("Log", "LogLevel"));
             LogToConsole.set_from_config(readBool("Log", "LogToConsole"));
             LogToDebug.set_from_config(readBool("Log", "LogToDebug"));
@@ -510,6 +511,16 @@ bool Config::Reload(std::filesystem::path iniPath)
         {
             SharpnessShader.set_from_config(
                 readString("Sharpness", "Shader", true).transform(CodeToEnum<SharpenShader>));
+            if (auto setting = readInt("CAS", "BabaModel"); setting.has_value())
+                BabaNeuralModel.set_from_config(std::clamp(setting.value(), 0, 1));
+            if (auto setting = readFloat("CAS", "BabaEdgeResponse"); setting.has_value())
+                BabaNeuralEdgeResponse.set_from_config(std::clamp(setting.value(), -1.0f, 1.0f));
+            if (auto setting = readInt("CAS", "BabaDebugView"); setting.has_value())
+                BabaNeuralDebugView.set_from_config(std::clamp(setting.value(), 0, 2));
+            if (auto setting = readInt("CAS", "OptiSharpenModel"); setting.has_value())
+                OptiSharpenModel.set_from_config(std::clamp(setting.value(), 0, 3));
+            if (auto setting = readInt("CAS", "OptiSharpenDebugView"); setting.has_value())
+                OptiSharpenDebugView.set_from_config(std::clamp(setting.value(), 0, 2));
             OverrideSharpness.set_from_config(readBool("Sharpness", "OverrideSharpness"));
 
             if (auto setting = readFloat("Sharpness", "Sharpness"); setting.has_value())
@@ -915,6 +926,7 @@ bool Config::Reload(std::filesystem::path iniPath)
             ForceVsync.set_from_config(readBool("V-Sync", "ForceVsync"));
             VsyncInterval.set_from_config(readInt("V-Sync", "SyncInterval"));
             VulkanPresentMode.set_from_config(readInt("V-Sync", "VulkanPresentMode"));
+            VsyncThroughVulkan.set_from_config(readBool("V-Sync", "VsyncThroughVulkan"));
         }
 
         // Libraries
@@ -1835,6 +1847,13 @@ bool Config::SaveIni()
         std::string shader = SharpnessShader.value_for_config()
                                  .transform(EnumToCode<SharpenShader>) // Turn enum into string
                                  .value_or("auto");
+        ini.SetValue("CAS", "BabaModel", GetIntValue(Instance()->BabaNeuralModel.value_for_config()).c_str());
+        ini.SetValue("CAS", "BabaEdgeResponse",
+                     GetFloatValue(Instance()->BabaNeuralEdgeResponse.value_for_config()).c_str());
+        ini.SetValue("CAS", "BabaDebugView", GetIntValue(Instance()->BabaNeuralDebugView.value_for_config()).c_str());
+        ini.SetValue("CAS", "OptiSharpenModel", GetIntValue(Instance()->OptiSharpenModel.value_for_config()).c_str());
+        ini.SetValue("CAS", "OptiSharpenDebugView",
+                     GetIntValue(Instance()->OptiSharpenDebugView.value_for_config()).c_str());
 
         ini.SetValue("Sharpness", "Shader", shader.c_str());
 
@@ -2099,6 +2118,7 @@ bool Config::SaveIni()
     // Logging
     {
         ini.SetValue("Log", "LogToFile", GetBoolValue(Instance()->LogToFile.value_for_config()).c_str());
+        ini.SetValue("Log", "D3D12DRED", GetBoolValue(Instance()->LogD3D12Dred.value_for_config()).c_str());
         ini.SetValue("Log", "LogLevel", GetIntValue(Instance()->LogLevel.value_for_config()).c_str());
         ini.SetValue("Log", "LogToConsole", GetBoolValue(Instance()->LogToConsole.value_for_config()).c_str());
         ini.SetValue("Log", "LogToDebug", GetBoolValue(Instance()->LogToDebug.value_for_config()).c_str());
@@ -2230,6 +2250,8 @@ bool Config::SaveIni()
         ini.SetValue("V-Sync", "SyncInterval", GetIntValue(Instance()->VsyncInterval.value_for_config()).c_str());
         ini.SetValue("V-Sync", "VulkanPresentMode",
                      GetIntValue(Instance()->VulkanPresentMode.value_for_config()).c_str());
+        ini.SetValue("V-Sync", "VsyncThroughVulkan",
+                     GetBoolValue(Instance()->VsyncThroughVulkan.value_for_config()).c_str());
 
         if (Instance()->VsyncInterval.has_value())
         {

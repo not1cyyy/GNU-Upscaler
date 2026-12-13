@@ -65,6 +65,7 @@ GAME_SETTING(ColorResourceBarrier);
 GAME_SETTING(CreateHeaps);
 GAME_SETTING(DisableOTA);
 GAME_SETTING(DisableReactiveMask);
+GAME_SETTING(RRAllowRegularUpscalers);
 GAME_SETTING(DontUseNTShared);
 GAME_SETTING(DxgiSpoofing);
 GAME_SETTING(EnableFfxInputs);
@@ -140,7 +141,7 @@ const std::vector<GameConfig> gameConfigs = {
     // Spoofing not required for DLSS inputs for both Dx12 and Vk
     {
         .exes = { "beamng.drive.x64.exe" },
-        .defaults = { DxgiSpoofing = false },
+        .defaults = { DxgiSpoofing = false, AutoExposure = true },
         .quirks = { HideFsr4 },
     },
 
@@ -149,6 +150,7 @@ const std::vector<GameConfig> gameConfigs = {
     {
         .exes = { "rdr2.exe", "playrdr2.exe" },
         .defaults = { EnableFsr3Inputs = false, DxgiSpoofing = false },
+        .quirks = { DeferStreamlineUntilRenderApi },
     },
 
     // Red Dead Redemption
@@ -228,6 +230,18 @@ const std::vector<GameConfig> gameConfigs = {
     {
         .ueExes = { "client" },
         .defaults = { UseNtdllHooks = false, FGPreserveSwapChain = false },
+    },
+
+    // Jade Dynasty / Zhuxian
+    {
+        .ueExes = { "zhuxianclient" },
+        .defaults = { UseNtdllHooks = false },
+    },
+
+    // Silver Palace
+    {
+        .ueExes = { "silverpalaceclient" },
+        .defaults = { UseNtdllHooks = false },
     },
 
     // Zenless Zone Zero
@@ -337,7 +351,8 @@ const std::vector<GameConfig> gameConfigs = {
     // Avatar: Frontiers of Pandora
     // SL spoof enough to unlock DLSSG, blocked spoofing due to broken RT/performance overhead, Hudfix incompatible
     {
-        .exes = { "afop.exe" },
+        .exes = { "afop.exe", "outlaws.exe", "outlaws_plus.exe", "raymanlegendsretold.exe",
+                  "raymanlegendsretold_steam.exe", "raymanlegendsretold_plus.exe" },
         .defaults = { EnableFsr2Inputs = false, EnableFsr3Inputs = false, DxgiSpoofing = false,
                       WithUpscalerFGInput(FGDisableHUDFix = true) },
     },
@@ -526,6 +541,7 @@ const std::vector<GameConfig> gameConfigs = {
     {
         .exes = { "metro.exe" },
         .defaults = { DxgiSpoofing = false },
+        .quirks = { SkipD3D11FeatureLevelElevation },
     },
 
     // Kingdom Come: Deliverance II
@@ -533,14 +549,6 @@ const std::vector<GameConfig> gameConfigs = {
     {
         .exes = { "kingdomcome.exe" },
         .quirks = { DLSSGFrameLatencyWaitable },
-    },
-
-    // Star Wars: Outlaws
-    // SL spoof enough to unlock everything DLSS, Hudfix incompatible
-    {
-        .exes = { "outlaws.exe", "outlaws_plus.exe" },
-        .defaults = { EnableFsr2Inputs = false, EnableFsr3Inputs = false, DxgiSpoofing = false,
-                      WithUpscalerFGInput(FGDisableHUDFix = true) },
     },
 
     // Lies of P
@@ -661,6 +669,13 @@ const std::vector<GameConfig> gameConfigs = {
     {
         .exes = { "acshadows.exe", "acshadows_plus.exe", "acblackflag.exe", "acblackflag_plus.exe",
                   "fbcfirebreak.exe" },
+        .defaults = { DxgiSpoofing = false },
+    },
+
+    // Assassin's Creed Origins, Assassin's Creed Odyssey, Tom Clancy's Ghost Recon Wildlands
+    {
+        .exes = { "acorigins.exe", "acorigins_plus.exe", "acodyssey.exe", "acodyssey_plus.exe", "grw.exe",
+                  "grw_plus.exe" },
         .defaults = { DxgiSpoofing = false },
     },
 

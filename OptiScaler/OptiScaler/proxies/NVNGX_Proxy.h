@@ -988,10 +988,15 @@ class NVNGXProxy
     }
 
     // DirectX12
+    static ID3D12Device* NgxDevice(ID3D12Device* device) { return Util::WithoutReShade(device); }
+    static ID3D12GraphicsCommandList* NgxCommandList(ID3D12GraphicsCommandList* cmdList) { return Util::WithoutReShade(cmdList); }
+
     static bool InitDx12(ID3D12Device* InDevice)
     {
         if (_dx12Inited)
             return true;
+
+        InDevice = NgxDevice(InDevice);
 
         InitNVNGX();
 
@@ -1178,6 +1183,7 @@ class NVNGXProxy
     static PFN_VULKAN_Init_Ext2 VULKAN_Init_Ext2() { return _module.VULKAN_Init_Ext2; }
 
     static PFN_VULKAN_Init VULKAN_Init() { return _module.VULKAN_Init; }
+    static PFN_VULKAN_RequiredExtensions VULKAN_RequiredExtensions() { return _module.VULKAN_RequiredExtensions; }
 
     static PFN_VULKAN_GetFeatureDeviceExtensionRequirements VULKAN_GetFeatureDeviceExtensionRequirements()
     {

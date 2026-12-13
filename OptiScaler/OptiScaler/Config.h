@@ -256,6 +256,7 @@ enum class LowLatencyMode : uint32_t
     AntiLagVk,
     Reflex,
     FpsLimiter,
+    LatencyFlex2, // OptiScaler's LatencyFleX 2, D3D12 and D3D11 on DXVK
     _
 };
 
@@ -294,10 +295,12 @@ class Config
     CustomOptional<bool, NoDefault> DisplayResolution;
     CustomOptional<bool, NoDefault> DynamicResolution;
     CustomOptional<bool, NoDefault> DisableReactiveMask;
+    CustomOptional<bool> RRAllowRegularUpscalers { false };
     CustomOptional<float> DlssReactiveMaskBias { 0.45f };
 
     // Logging
     CustomOptional<bool> LogToFile { false };
+    CustomOptional<bool> LogD3D12Dred { false };
     CustomOptional<bool> LogToConsole { false };
     CustomOptional<bool> LogToDebug { false };
     CustomOptional<bool> LogToNGX { false };
@@ -360,6 +363,13 @@ class Config
 
     // Sharpness
     CustomOptional<SharpenShader> SharpnessShader { SharpenShader::RCAS };
+    // BaBa Neural Sharpening
+    CustomOptional<int> BabaNeuralModel { 0 };
+    CustomOptional<float> BabaNeuralEdgeResponse { 0.0f };
+    CustomOptional<int> BabaNeuralDebugView { 0 };
+    // OptiSharpen
+    CustomOptional<int> OptiSharpenModel { 3 };
+    CustomOptional<int> OptiSharpenDebugView { 0 };
     CustomOptional<bool> OverrideSharpness { false };
     CustomOptional<float> Sharpness { 0.4f };
 
@@ -844,6 +854,7 @@ class Config
     CustomOptional<bool, NoDefault> ForceVsync;
     CustomOptional<UINT> VsyncInterval { 0 };
     CustomOptional<int, NoDefault> VulkanPresentMode; // VkPresentModeKHR
+    CustomOptional<bool> VsyncThroughVulkan { true }; // D3D games on dxvk/vkd3d-proton
 
     // Old configs for compat reasons
     CustomOptional<bool, NoDefault> _DONTUSE_Fsr4ForceEnableInt8;

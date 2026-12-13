@@ -29,6 +29,7 @@
 #include <magic_enum.hpp>
 
 #include <low_latency/input/input_antilag2.h>
+#include <low_latency/low_latency_tech/lfx2_device.h>
 
 #ifdef DXGI_DEBUG_ENABLED
 #include <magic_enum.hpp>
@@ -871,7 +872,8 @@ static HRESULT LocalPresent(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT 
     }
 
     // Fallback when FGPresent is not hooked for V-sync
-    if (willPresent && Config::Instance()->ForceVsync.has_value())
+    if (willPresent && Config::Instance()->ForceVsync.has_value() &&
+        !(State::Instance().dxgiOnVulkan && Config::Instance()->VsyncThroughVulkan.value_or_default()))
     {
         LOG_DEBUG("ForceVsync: {}, VsyncInterval: {}, SCAllowTearing: {}, realExclusiveFullscreen: {}",
                   Config::Instance()->ForceVsync.value(), Config::Instance()->VsyncInterval.value_or_default(),
@@ -978,7 +980,10 @@ static HRESULT LocalPresent(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT 
         }
 
         if (isCurrent)
+        {
             State::Instance().frameCount++;
+            Lfx2Device::swapchain_present();
+        }
     }
 
     if (willPresent && ownerSC != nullptr)
@@ -1650,6 +1655,9 @@ HRESULT STDMETHODCALLTYPE WrappedIDXGISwapChain4::ResizeBuffers(UINT BufferCount
             LOG_WARN("Can't get swapchain desc!");
     }
 
+    if (SUCCEEDED(result) && IsCurrentSwapchain(this))
+        Lfx2Device::swapchain_changed();
+
     if (result == DXGI_ERROR_DEVICE_REMOVED && State::Instance().currentD3D12Device != nullptr)
         Util::GetDeviceRemovedReason(State::Instance().currentD3D12Device);
 
@@ -2099,6 +2107,9 @@ HRESULT STDMETHODCALLTYPE WrappedIDXGISwapChain4::ResizeBuffers1(UINT BufferCoun
         if (IsCurrentSwapchain(this) && _real->GetDesc(&State::Instance().currentSwapchainDesc) != S_OK)
             LOG_WARN("Can't get swapchain desc!");
     }
+
+    if (SUCCEEDED(result) && IsCurrentSwapchain(this))
+        Lfx2Device::swapchain_changed();
 
     if (result == DXGI_ERROR_DEVICE_REMOVED && State::Instance().currentD3D12Device != nullptr)
         Util::GetDeviceRemovedReason(State::Instance().currentD3D12Device);

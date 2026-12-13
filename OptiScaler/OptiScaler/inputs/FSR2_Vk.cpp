@@ -344,8 +344,16 @@ static FfxErrorCode ffxFsr2ContextCreate_Vk(FfxFsr2Context* context, FfxFsr2Cont
     if (contextDescription->device == VK_NULL_HANDLE)
         return ccResult;
 
-    _vkDevice = (VkDevice) contextDescription->device;
-    LOG_DEBUG("VkDevice: {:X}", (size_t) _vkDevice);
+    if (_vkDevice == VK_NULL_HANDLE)
+    {
+        _vkDevice = (VkDevice) contextDescription->device;
+        LOG_DEBUG("VkDevice: {:X}", (size_t) _vkDevice);
+    }
+    else if (_vkDevice != (VkDevice) contextDescription->device)
+    {
+        LOG_WARN("Context description device {:X} is not the known VkDevice {:X}, keeping the known one",
+                 (size_t) contextDescription->device, (size_t) _vkDevice);
+    }
 
     // Re-initialise NGX when the device this input initialised it with was replaced
     if (!state.nvngxVkInited || (_nvngxInited && _nvngxDevice.load() != _vkDevice))
@@ -775,4 +783,7 @@ void FSR2VkDeviceDestroyed(VkDevice device)
 {
     VkDevice expected = device;
     _nvngxDevice.compare_exchange_strong(expected, nullptr);
+
+    if (_vkDevice == device)
+        _vkDevice = nullptr;
 }

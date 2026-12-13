@@ -5,6 +5,7 @@
 #include "dx12/ffx_api_dx12.h"
 #include "proxies/FfxApi_Proxy.h"
 #include <shaders/auto_exposure/AE_Dx12.h>
+#include <shaders/color_clamp/CC_Dx12.h>
 
 class FFXFeatureDx12 : public FFXFeature, public IFeature_Dx12
 {
@@ -12,10 +13,14 @@ class FFXFeatureDx12 : public FFXFeature, public IFeature_Dx12
     std::unique_ptr<AE_Dx12> _autoExposure;
     bool _customAutoExposure = false;
 
+    std::unique_ptr<ColorClamp_Dx12> _colorClamp;
+    HMODULE _upscalerModule = nullptr;
+
     // Custom upscaler dll, nullptr for the regular FFX ones
     CustomFfxModule* _customUpscaler = nullptr;
 
     NVSDK_NGX_Parameter* SetParameters(NVSDK_NGX_Parameter* InParameters);
+    ID3D12Resource* ClampColorInput(ID3D12GraphicsCommandList* InCommandList, ID3D12Resource* InColor);
 
   protected:
     bool InitFFX(const NVSDK_NGX_Parameter* InParameters);

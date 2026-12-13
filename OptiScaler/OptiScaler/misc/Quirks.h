@@ -33,6 +33,7 @@ enum class GameQuirk : uint64_t
     DLSSGFrameLatencyWaitable, // Game waits on the frame latency waitable, SL must not consume it too
     HideFsr4,       // FFX inputs: game's options menu breaks when every upscaler it knows is available (BeamNG)
     ExtendedSearch, // Extend the search when normal lookup fails (Phantom Blade Zero)
+    DeferStreamlineUntilRenderApi, // RDR2 creates D3D12 probe devices even when rendering with Vulkan
     // Don't forget to add the new entry to printQuirks
     _
 };
