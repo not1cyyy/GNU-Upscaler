@@ -782,10 +782,7 @@ bool XeFG_Dx12::Dispatch()
 
     LOG_DEBUG("_frameCount: {}, willDispatchFrame: {}, fIndex: {}", _frameCount, willDispatchFrame, fIndex);
 
-    if (!_resourceReady[fIndex].contains(FG_ResourceType::Depth) ||
-        !_resourceReady[fIndex].at(FG_ResourceType::Depth) ||
-        !_resourceReady[fIndex].contains(FG_ResourceType::Velocity) ||
-        !_resourceReady[fIndex].at(FG_ResourceType::Velocity))
+    if (!IsResourceReady(FG_ResourceType::Depth, fIndex) || !IsResourceReady(FG_ResourceType::Velocity, fIndex))
     {
         LOG_WARN("Depth or Velocity is not ready, skipping");
         return false;
@@ -920,24 +917,38 @@ bool XeFG_Dx12::Dispatch()
 
     if (!_noHudless[fIndex])
     {
-        auto res = &_frameResources[fIndex][FG_ResourceType::HudlessColor];
-        if (res->validity != FG_ResourceValidity::ValidNow)
+        Dx12Resource resCopy {};
+        bool shouldSet = false;
         {
-            res->validity = FG_ResourceValidity::UntilPresentFromDispatch;
-            res->frameIndex = fIndex;
-            SetResource(res);
+            auto res = GetResource(FG_ResourceType::HudlessColor, fIndex);
+            if (res && res->resource != nullptr && res->validity != FG_ResourceValidity::ValidNow)
+            {
+                resCopy = *res;
+                resCopy.validity = FG_ResourceValidity::UntilPresentFromDispatch;
+                resCopy.frameIndex = fIndex;
+                shouldSet = true;
+            }
         }
+        if (shouldSet)
+            SetResource(&resCopy);
     }
 
     if (!_noDistortionField[fIndex])
     {
-        auto res = &_frameResources[fIndex][FG_ResourceType::Distortion];
-        if (res->validity != FG_ResourceValidity::ValidNow)
+        Dx12Resource resCopy {};
+        bool shouldSet = false;
         {
-            res->validity = FG_ResourceValidity::UntilPresentFromDispatch;
-            res->frameIndex = fIndex;
-            SetResource(res);
+            auto res = GetResource(FG_ResourceType::Distortion, fIndex);
+            if (res && res->resource != nullptr && res->validity != FG_ResourceValidity::ValidNow)
+            {
+                resCopy = *res;
+                resCopy.validity = FG_ResourceValidity::UntilPresentFromDispatch;
+                resCopy.frameIndex = fIndex;
+                shouldSet = true;
+            }
         }
+        if (shouldSet)
+            SetResource(&resCopy);
     }
 
     XeFGProxy::EnableDebugFeature()(_swapChainContext, XEFG_SWAPCHAIN_DEBUG_FEATURE_TAG_INTERPOLATED_FRAMES,

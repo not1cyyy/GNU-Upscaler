@@ -46,6 +46,10 @@ bool IFGFeature_Dx12::HasResource(FG_ResourceType type, int index)
     if (index < 0)
         index = GetIndex();
 
+    if (index < 0 || index >= BUFFER_COUNT)
+        return false;
+
+    std::shared_lock lock(_resourceMutex[index]);
     return _frameResources[index].contains(type);
 }
 

@@ -27,6 +27,7 @@
 
 #include <d3d12.h>
 #include <detours/detours.h>
+#include <system_error>
 
 #define XEFG_RESOURCE_REF_LIMIT 1
 
@@ -1477,11 +1478,11 @@ HRESULT FGHooks::FGPresent(IDXGISwapChain* This, UINT SyncInterval, UINT Flags,
                 // filter out possibly wrong measured high values
                 if (upscalerTime > 0.0 && upscalerTime < 100.0)
                 {
-                    State::Instance().frameTimeMutex.lock();
+                    std::scoped_lock lock(State::Instance().frameTimeMutex);
                     State::Instance().upscaleTimes.push_back(upscalerTime);
-                    State::Instance().upscaleTimes.pop_front();
+                    if (!State::Instance().upscaleTimes.empty())
+                        State::Instance().upscaleTimes.pop_front();
                     State::Instance().lastUpscalerGpuMs = upscalerTime;
-                    State::Instance().frameTimeMutex.unlock();
                 }
             }
         }
@@ -1501,17 +1502,32 @@ HRESULT FGHooks::FGPresent(IDXGISwapChain* This, UINT SyncInterval, UINT Flags,
         FrameLimit::prePresent(fgLimitActive);
 
     const bool useMutex = config->FGUseMutexForSwapchain.value_or_default();
+    struct FgMutexScopeGuard
+    {
+        IFGFeature* feature = nullptr;
+        ~FgMutexScopeGuard()
+        {
+            if (feature != nullptr)
+            {
+                LOG_TRACE("Releasing FG->Mutex: {}", feature->Mutex.getOwner());
+                feature->Mutex.unlockThis(2);
+            }
+        }
+    } fgMutexGuard;
+
     bool mutexUsed = false;
-    if (willPresent && fg != nullptr && fg->IsActive() && !fg->IsPaused() && useMutex && fg->Mutex.getOwner() != 2)
+    if (willPresent && fg != nullptr && fg->IsActive() && !fg->IsPaused() && useMutex && fg->Mutex.getOwner() != 2 &&
+        !fg->Mutex.isLockedByThisThread())
     {
         LOG_TRACE("Waiting FG->Mutex 2, current: {}", fg->Mutex.getOwner());
         fg->Mutex.lock(2);
         mutexUsed = true;
+        fgMutexGuard.feature = fg;
         LOG_TRACE("Accuired FG->Mutex: {}", fg->Mutex.getOwner());
     }
 
     // FG can become active after the check above, its Present then would race with EvaluateState
-    const bool fgFeatureActive =
+    bool fgFeatureActive =
         fg != nullptr && fg->IsActive() && !fg->IsPaused() && (!useMutex || mutexUsed || fg->Mutex.getOwner() == 2);
 
     sl::FrameToken* localToken = nullptr;
@@ -1541,12 +1557,31 @@ HRESULT FGHooks::FGPresent(IDXGISwapChain* This, UINT SyncInterval, UINT Flags,
 
     if (willPresent && fgFeatureActive)
     {
-        if (state.activeFgInput == FGInput::FSRFG)
-            ffxPresentCallback();
-        else if (state.activeFgInput == FGInput::FSRFG30)
-            FSR3FG::ffxPresentCallback();
+        try
+        {
+            if (state.activeFgInput == FGInput::FSRFG)
+                ffxPresentCallback();
+            else if (state.activeFgInput == FGInput::FSRFG30)
+                FSR3FG::ffxPresentCallback();
 
-        fg->Present();
+            fg->Present();
+        }
+        catch (const std::system_error& e)
+        {
+            LOG_ERROR("FGHooks::FGPresent caught std::system_error: {} (code: {}, category: {})", e.what(),
+                      e.code().value(), e.code().category().name());
+            fgFeatureActive = false;
+        }
+        catch (const std::exception& e)
+        {
+            LOG_ERROR("FGHooks::FGPresent caught std::exception: {}", e.what());
+            fgFeatureActive = false;
+        }
+        catch (...)
+        {
+            LOG_ERROR("FGHooks::FGPresent caught unknown C++ exception");
+            fgFeatureActive = false;
+        }
     }
     else if (willPresent && fg != nullptr)
     {
@@ -1684,10 +1719,11 @@ HRESULT FGHooks::FGPresent(IDXGISwapChain* This, UINT SyncInterval, UINT Flags,
         ReleaseSemaphore(_semaphore, 1, nullptr);
     }
 
-    if (mutexUsed && fg != nullptr)
+    if (fgMutexGuard.feature != nullptr)
     {
-        LOG_TRACE("Releasing FG->Mutex: {}", fg->Mutex.getOwner());
-        fg->Mutex.unlockThis(2);
+        LOG_TRACE("Releasing FG->Mutex: {}", fgMutexGuard.feature->Mutex.getOwner());
+        fgMutexGuard.feature->Mutex.unlockThis(2);
+        fgMutexGuard.feature = nullptr;
     }
 
     LOG_DEBUG("Present finished");

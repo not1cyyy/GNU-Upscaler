@@ -24,7 +24,7 @@ UINT64 IFGFeature::StartNewFrame()
     auto fIndex = GetIndex();
     LOG_DEBUG("_frameCount: {}, fIndex: {}", _frameCount, fIndex);
 
-    _resourceReady[fIndex].clear();
+    _resourceReadyMask[fIndex].store(0, std::memory_order_release);
     _waitingExecute[fIndex] = false;
 
     _noUi[fIndex] = true;
@@ -41,7 +41,11 @@ bool IFGFeature::IsResourceReady(FG_ResourceType type, int index)
     if (index < 0)
         index = GetIndex();
 
-    return _resourceReady[index].contains(type);
+    if (index < 0 || index >= BUFFER_COUNT || type >= FG_ResourceType::ResourceTypeCOUNT)
+        return false;
+
+    const uint32_t bit = 1u << static_cast<uint32_t>(type);
+    return (_resourceReadyMask[index].load(std::memory_order_acquire) & bit) != 0;
 }
 
 bool IFGFeature::WaitingExecution(int index)
@@ -325,8 +329,12 @@ void IFGFeature::SetResourceReady(FG_ResourceType type, int index)
     if (index < 0)
         index = GetIndex();
 
-    _resourceReady[index][type] = true;
-    _resourceFrame[type] = _frameCount;
+    if (index < 0 || index >= BUFFER_COUNT || type >= FG_ResourceType::ResourceTypeCOUNT)
+        return;
+
+    const uint32_t bit = 1u << static_cast<uint32_t>(type);
+    _resourceReadyMask[index].fetch_or(bit, std::memory_order_release);
+    _resourceFrame[static_cast<uint32_t>(type)].store(_frameCount, std::memory_order_release);
 }
 
 UINT IFGFeature::GetInterpolatedFrameCount() const

@@ -860,11 +860,13 @@ static HRESULT LocalPresent(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT 
                 // filter out possibly wrong measured high values
                 if (upscalerTime > 0.0 && upscalerTime < 100.0)
                 {
-                    State::Instance().frameTimeMutex.lock();
-                    State::Instance().upscaleTimes.push_back(upscalerTime);
-                    State::Instance().upscaleTimes.pop_front();
-                    State::Instance().lastUpscalerGpuMs = upscalerTime;
-                    State::Instance().frameTimeMutex.unlock();
+                    {
+                        std::scoped_lock lock(State::Instance().frameTimeMutex);
+                        State::Instance().upscaleTimes.push_back(upscalerTime);
+                        if (!State::Instance().upscaleTimes.empty())
+                            State::Instance().upscaleTimes.pop_front();
+                        State::Instance().lastUpscalerGpuMs = upscalerTime;
+                    }
                     FSR4Models::EvaluateGpuBudget(upscalerTime);
                 }
             }

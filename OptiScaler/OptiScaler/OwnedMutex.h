@@ -20,19 +20,30 @@ class OwnedMutex
         owner.store(_owner, std::memory_order_release);
     }
 
-    // Only unlocks if owner matches
+    // Only unlocks if owner and thread match
     void unlockThis(uint32_t _owner)
     {
-        uint32_t current_owner = owner.load(std::memory_order_acquire);
+        if (_owner == 0)
+            return;
 
-        if (current_owner == 0 || current_owner != _owner)
+        const DWORD currentThread = GetCurrentThreadId();
+        const DWORD lockThread = ownerThread.load(std::memory_order_acquire);
+        uint32_t expected = _owner;
+
+        if (lockThread != currentThread)
         {
-            LOG_WARN("current_owner: {}, _owner: {}", current_owner, _owner);
+            LOG_WARN("Cross-thread unlock ignored: current_owner: {}, _owner: {}, lockThread: {}, currentThread: {}",
+                     owner.load(std::memory_order_acquire), _owner, lockThread, currentThread);
+            return;
+        }
+
+        if (!owner.compare_exchange_strong(expected, 0, std::memory_order_acq_rel, std::memory_order_acquire))
+        {
+            LOG_WARN("current_owner: {}, _owner: {}", expected, _owner);
             return;
         }
 
         ownerThread.store(0, std::memory_order_release);
-        owner.store(0, std::memory_order_release);
         mtx.unlock();
     }
 
