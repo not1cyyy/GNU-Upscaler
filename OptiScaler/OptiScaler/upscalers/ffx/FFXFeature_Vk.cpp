@@ -6,6 +6,7 @@
 #include "nvsdk_ngx_vk.h"
 #include <fsr4/FSR4DriverProviderVk.h>
 #include <fsr4/FSR4Models.h>
+#include <misc/DeferredRelease.h>
 
 static inline uint32_t ffxApiGetSurfaceFormatVKLocal(VkFormat fmt)
 {
@@ -124,6 +125,36 @@ static inline FfxApiResourceDescription ffxApiGetImageResourceDescriptionVKLocal
     return resourceDescription;
 }
 
+static constexpr uint32_t MaxPipelineLayouts = 200;
+
+static thread_local uint32_t* _pipelineLayoutCounter = nullptr;
+static PFN_vkGetDeviceProcAddr o_FfxGetDeviceProcAddr = nullptr;
+static PFN_vkCreatePipelineLayout o_FfxCreatePipelineLayout = nullptr;
+
+static VkResult VKAPI_CALL FfxCreatePipelineLayout(VkDevice device, const VkPipelineLayoutCreateInfo* pCreateInfo,
+                                                   const VkAllocationCallbacks* pAllocator,
+                                                   VkPipelineLayout* pPipelineLayout)
+{
+    if (_pipelineLayoutCounter != nullptr)
+        (*_pipelineLayoutCounter)++;
+    return o_FfxCreatePipelineLayout(device, pCreateInfo, pAllocator, pPipelineLayout);
+}
+
+static PFN_vkVoidFunction VKAPI_CALL FfxGetDeviceProcAddr(VkDevice device, const char* pName)
+{
+    auto function = o_FfxGetDeviceProcAddr(device, pName);
+    if (function == nullptr || pName == nullptr || std::strcmp(pName, "vkCreatePipelineLayout") != 0)
+        return function;
+    o_FfxCreatePipelineLayout = (PFN_vkCreatePipelineLayout) function;
+    return (PFN_vkVoidFunction) &FfxCreatePipelineLayout;
+}
+
+struct ScopedPipelineLayoutCounter
+{
+    ScopedPipelineLayoutCounter(uint32_t& counter) { _pipelineLayoutCounter = &counter; }
+    ~ScopedPipelineLayoutCounter() { _pipelineLayoutCounter = nullptr; }
+};
+
 FFXFeatureVk::FFXFeatureVk(unsigned int InHandleId, NVSDK_NGX_Parameter* InParameters,
                            const std::string& customUpscaler)
     : FFXFeature(InHandleId, InParameters), IFeature_Vk(InHandleId, InParameters), IFeature(InHandleId, InParameters)
@@ -219,10 +250,8 @@ bool FFXFeatureVk::InitFFX(const NVSDK_NGX_Parameter* InParameters)
         backendDesc.vkDevice = Device;
         backendDesc.vkPhysicalDevice = PhysicalDevice;
 
-        if (GDPA == nullptr)
-            backendDesc.vkDeviceProcAddr = vkGetDeviceProcAddr;
-        else
-            backendDesc.vkDeviceProcAddr = GDPA;
+        o_FfxGetDeviceProcAddr = GDPA != nullptr ? GDPA : vkGetDeviceProcAddr;
+        backendDesc.vkDeviceProcAddr = &FfxGetDeviceProcAddr;
 
         // The device is used for filtering out unsupported upscalers (FSR4), the fields after the header are
         // VkDeviceContext of FFX SDK 2.x
@@ -306,6 +335,8 @@ bool FFXFeatureVk::InitFFX(const NVSDK_NGX_Parameter* InParameters)
         }
 
         LOG_DEBUG("_createContext!");
+        _pipelineLayouts = 0;
+        ScopedPipelineLayoutCounter layoutCounter(_pipelineLayouts);
         auto ret = _ffx->CreateContext(&_context, &_contextDesc.header, NULL);
 
         if (ret != FFX_API_RETURN_OK)
@@ -316,6 +347,35 @@ bool FFXFeatureVk::InitFFX(const NVSDK_NGX_Parameter* InParameters)
     }
 
     SetInit(true);
+
+    return true;
+}
+
+bool FFXFeatureVk::ReplaceContext(const NVSDK_NGX_Parameter* InParameters)
+{
+    LOG_INFO("{} of {} pipeline layouts used, the last model took {}, replacing the context", _pipelineLayouts,
+             MaxPipelineLayouts, _modelPipelineLayouts);
+
+    const auto oldContext = std::exchange(_context, nullptr);
+    const auto oldLayouts = _pipelineLayouts;
+    SetInit(false);
+
+    if (!InitFFX(InParameters))
+    {
+        _context = oldContext;
+        _pipelineLayouts = oldLayouts;
+        SetInit(true);
+        return false;
+    }
+
+    DeferredRelease::Enqueue([ffx = _ffx, context = oldContext]() mutable { ffx->DestroyContext(&context, nullptr); },
+                             (uint64_t) Device);
+
+    _velocity = 1.0f;
+    _reactiveScale = 1.0f;
+    _shadingScale = 1.0f;
+    _accAddPerFrame = 0.333f;
+    _minDisOccAcc = -0.333f;
 
     return true;
 }
@@ -353,9 +413,19 @@ bool FFXFeatureVk::EvaluateInternal(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Param
 
     unsigned int reset = 0;
     InParameters->Get(NVSDK_NGX_Parameter_Reset, &reset);
-    params.reset = (reset == 1);
 
     GetRenderResolution(InParameters, &params.renderSize.width, &params.renderSize.height);
+
+    const bool contextFull =
+        _modelPipelineLayouts != 0 && _pipelineLayouts + _modelPipelineLayouts > MaxPipelineLayouts;
+
+    if (contextFull && !ReplaceContext(InParameters))
+    {
+        LOG_WARN("Can't replace the full context, skipping the frame");
+        return true;
+    }
+
+    params.reset = reset == 1 || contextFull;
 
     LOG_DEBUG("Input Resolution: {0}x{1}", params.renderSize.width, params.renderSize.height);
 
@@ -696,7 +766,13 @@ bool FFXFeatureVk::EvaluateInternal(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Param
     }
 
     LOG_DEBUG("Dispatch!!");
-    auto result = _ffx->Dispatch(&_context, &params.header);
+    ffxReturnCode_t result;
+    const auto previousLayouts = _pipelineLayouts;
+    {
+        ScopedPipelineLayoutCounter layoutCounter(_pipelineLayouts);
+        result = _ffx->Dispatch(&_context, &params.header);
+    }
+    _modelPipelineLayouts = std::max(_modelPipelineLayouts, _pipelineLayouts - previousLayouts);
 
     if (result != FFX_API_RETURN_OK)
     {

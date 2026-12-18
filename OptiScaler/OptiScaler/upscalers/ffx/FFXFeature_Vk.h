@@ -27,6 +27,10 @@ class FFXFeatureVk : public FFXFeature, public IFeature_Vk
 
     NVSDK_NGX_Resource_VK* ClampColorInput(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Resource_VK* InColor);
 
+    uint32_t _pipelineLayouts = 0;
+    uint32_t _modelPipelineLayouts = 0;
+    bool ReplaceContext(const NVSDK_NGX_Parameter* InParameters);
+
     // Last logged inputs of the driver provided FSR 4
     std::string _lastFsr4Inputs;
 

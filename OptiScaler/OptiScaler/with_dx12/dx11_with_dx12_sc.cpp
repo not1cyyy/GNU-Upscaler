@@ -359,6 +359,9 @@ ULONG STDMETHODCALLTYPE Dx11wDx12SC::Release()
 
         State::Instance().swapchainInteropApi = SwapchainInteropApi::None;
 
+        _WaitForCopyQueueIdle();
+        SafeRelease(_fgSwapChain);
+
         auto fg = State::Instance().currentFG;
         if (fg != nullptr && fg->Mutex.getOwner() != 1 && fg->SwapchainContext() != nullptr)
         {

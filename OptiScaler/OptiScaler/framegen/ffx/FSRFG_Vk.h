@@ -68,6 +68,9 @@ class FSRFG_Vk : public virtual IFGFeature_Vk
     void QueryVersions();
     bool IsDriverVersionSelected();
     bool UsesDriver() const;
+
+    // HACK: FFX gets sRGB swapchain images described as UNORM, otherwise generated frames are too dark.
+    VkFormat FfxFormat() const;
     void ReleaseSwapchainContext();
     ffxReturnCode_t ConfigureEnabled(bool enabled);
     void ConfigureFramePaceTuning();

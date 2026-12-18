@@ -64,13 +64,17 @@ struct AmdExtD3DFactory : public IAmdExtD3DFactory
     {
         if (riid == __uuidof(IAmdExtD3DShaderIntrinsics))
         {
+            if (!linux && real != nullptr && SUCCEEDED(real->CreateInterface(pOuter, riid, ppvObject)) &&
+                *ppvObject != nullptr)
+            {
+                LOG_INFO("IAmdExtD3DShaderIntrinsics queried, returning the one from the driver");
+                return S_OK;
+            }
+
             if (Amdxc64Hooks::amdExtD3DShaderIntrinsics == nullptr)
                 Amdxc64Hooks::amdExtD3DShaderIntrinsics = new AmdExtD3DShaderIntrinsics();
 
             *ppvObject = Amdxc64Hooks::amdExtD3DShaderIntrinsics;
-
-            if (real != nullptr)
-                real->CreateInterface(pOuter, riid, (void**) &Amdxc64Hooks::o_amdExtD3DShaderIntrinsics);
 
             LOG_INFO("Custom IAmdExtD3DShaderIntrinsics queried, returning custom AmdExtD3DShaderIntrinsics");
 

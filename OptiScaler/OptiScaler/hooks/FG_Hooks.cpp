@@ -20,6 +20,7 @@
 #include <misc/IdentifyGpu.h>
 #include <hooks/Reflex_Hooks.h>
 #include <low_latency/input/input_common.h>
+#include <low_latency/low_latency_tech/ll_latencyflex2.h>
 #include <menu/menu_overlay_base.h>
 #include <menu/menu_overlay_dx.h>
 #include <imgui/ImGuiNotify.hpp>
@@ -1531,6 +1532,7 @@ HRESULT FGHooks::FGPresent(IDXGISwapChain* This, UINT SyncInterval, UINT Flags,
                 if (tokenResult == sl::Result::eOk)
                 {
                     ScopedOptiScalerReflex optiScalerCall {};
+                    StreamlineProxy::PCLSetMarker()(sl::PCLMarker::eRenderSubmitEnd, *localToken);
                     StreamlineProxy::PCLSetMarker()(sl::PCLMarker::ePresentStart, *localToken);
                 }
             }
@@ -1650,6 +1652,17 @@ HRESULT FGHooks::FGPresent(IDXGISwapChain* This, UINT SyncInterval, UINT Flags,
         LOG_DEBUG("Calling ReflexSleep");
         ScopedOptiScalerReflex optiScalerCall {};
         StreamlineProxy::ReflexSleep()(*localToken);
+
+        const uint32_t nextFrameId = (uint32_t) *localToken + 1;
+        sl::FrameToken* nextToken = nullptr;
+
+        if (StreamlineProxy::PCLSetMarker() != nullptr &&
+            StreamlineProxy::GetNewFrameToken()(nextToken, &nextFrameId) == sl::Result::eOk)
+        {
+            for (auto marker :
+                 { sl::PCLMarker::eSimulationStart, sl::PCLMarker::eSimulationEnd, sl::PCLMarker::eRenderSubmitStart })
+                StreamlineProxy::PCLSetMarker()(marker, *nextToken);
+        }
     }
 
     if (state.swapchainInteropApi == SwapchainInteropApi::None)

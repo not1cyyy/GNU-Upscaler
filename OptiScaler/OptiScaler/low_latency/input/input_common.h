@@ -114,7 +114,6 @@ class InputCommon
     static bool update_low_latency_tech(IUnknown* pDevice, API api, std::optional<LowLatencyMode> mode = std::nullopt);
     static void add_marker_to_report(const MarkerParams& marker_params);
     static bool copy_frame_reports(FrameReport* reports); // NVAPI_BUFFER_SIZE reports, oldest first
-    static bool output_latency(NV_LATENCY_RESULT_PARAMS* latency_params);
 
     // The API of the call's device
     static API device_api(const InputContext& inputContext, IUnknown* pDevice);
@@ -129,6 +128,7 @@ class InputCommon
 
   public:
     static InputResult set_low_latency_tech(IUnknown* pDevice, LowLatencyMode mode);
+    static bool output_latency(NV_LATENCY_RESULT_PARAMS* latency_params);
 
     // The time the output slept since the last call, 0 if it didn't
     static double take_sleep_ms() { return last_sleep_ms.exchange(0.0); }

@@ -139,14 +139,55 @@ HMODULE LibraryLoadHooks::LoadLibraryCheckW(std::wstring libName, LPCWSTR lpLibF
     {
         auto streamlineModule = NtdllProxy::LoadLibraryExW_Ldr(lpLibFullPath, NULL, 0);
 
-        if (streamlineModule != nullptr && streamlineModule != State::Instance().optiSlInterposer)
+        const auto optiInterposer = State::Instance().optiSlInterposer;
+        const std::filesystem::path requestedPath(lpLibFullPath);
+        if (streamlineModule != nullptr && streamlineModule == optiInterposer && !requestedPath.has_parent_path() &&
+            !requestedPath.has_root_path())
+        {
+            const auto gameInterposerPath = Util::ExePath().parent_path() / L"sl.interposer.dll";
+            std::error_code ec;
+            if (gameInterposerPath.is_absolute() && !Util::IsSubpath(gameInterposerPath, normalizedLocalSlPath) &&
+                std::filesystem::is_regular_file(gameInterposerPath, ec))
+            {
+                auto gameModule = NtdllProxy::LoadLibraryExW_Ldr(gameInterposerPath.c_str(), NULL, 0);
+                if (gameModule != nullptr && gameModule != optiInterposer)
+                {
+                    NtdllProxy::FreeLibrary_Ldr(streamlineModule);
+                    streamlineModule = gameModule;
+                    LOG_INFO(L"Redirected sl.interposer.dll to the game's interposer: {}",
+                             gameInterposerPath.wstring());
+                }
+                else if (gameModule != nullptr)
+                {
+                    NtdllProxy::FreeLibrary_Ldr(gameModule);
+                    LOG_WARN("Game interposer resolved to Opti's module; retaining the original load");
+                }
+                else
+                {
+                    const auto error = GetLastError();
+                    LOG_WARN(L"Failed to load game interposer: {} (error {}); retaining the original load",
+                             gameInterposerPath.wstring(), error);
+                }
+            }
+            else
+            {
+                LOG_WARN(L"No separate game interposer at {}; retaining the original load",
+                         gameInterposerPath.wstring());
+            }
+        }
+
+        if (streamlineModule != nullptr && streamlineModule != optiInterposer)
         {
             StreamlineHooks::hookInterposer(streamlineModule);
             slInterposerModule = streamlineModule;
         }
-        else
+        else if (streamlineModule == nullptr)
         {
             LOG_ERROR("Trying to load dll: {}", libNameA);
+        }
+        else
+        {
+            LOG_DEBUG("Not hooking Opti's own sl.interposer.dll");
         }
 
         return streamlineModule;

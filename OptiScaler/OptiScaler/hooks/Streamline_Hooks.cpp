@@ -149,6 +149,20 @@ void StreamlineHooks::streamlineLogCallback(sl::LogType type, const char* msg)
         o_logCallback(type, msg);
 }
 
+static bool RefusesNewerPlugins(uint32_t applicationId)
+{
+    switch (applicationId)
+    {
+    case 0x0623e7c8:
+    case 0x0616fc0b:
+    case 0x061198bf:
+    case 0x06323d82:
+        return true;
+    default:
+        return false;
+    }
+}
+
 sl::Result StreamlineHooks::hkslInit(const sl::Preferences& pref, uint64_t sdkVersion)
 {
     LOG_FUNC();
@@ -260,6 +274,16 @@ sl::Result StreamlineHooks::hkslInit(const sl::Preferences& pref, uint64_t sdkVe
                     }
                 }
             }
+        }
+
+        if (hasNewerPlugin && RefusesNewerPlugins(localPref.applicationId))
+        {
+            LOG_WARN("Streamline refuses plugins newer than the game's for application id 0x{:08x}, keeping game's",
+                     localPref.applicationId);
+            ImGui::InsertNotification({ ImGuiToastType::Warning, 20000,
+                                        "Streamline refuses newer plugins for this game, so it keeps its own "
+                                        "instead of the ones in OptiScaler's streamline folder." });
+            hasNewerPlugin = false;
         }
 
         // Insert local path only if a newer plugin was found

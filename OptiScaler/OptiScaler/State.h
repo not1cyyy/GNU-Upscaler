@@ -10,6 +10,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <atomic>
 #include <set>
 #include <deque>
 #include <mutex>
@@ -168,11 +169,26 @@ typedef struct CapturedHudlessInfo
 class State
 {
   public:
+    // DllMain initializes State before installing hooks. Once initialized, the fast path must not touch the MSVC
+    // magic-static TLS guard: some loader threads do not have a static TLS array.
     static State& Instance()
     {
+        auto* instance = _instance.load(std::memory_order_acquire);
+        if (instance == nullptr)
+            return InstanceSlow();
+        return *instance;
+    }
+
+  private:
+    inline static std::atomic<State*> _instance = nullptr;
+    static State& InstanceSlow()
+    {
         static State instance;
+        _instance.store(&instance, std::memory_order_release);
         return instance;
     }
+
+  public:
 
     std::string gameExe;
     std::string gameName;

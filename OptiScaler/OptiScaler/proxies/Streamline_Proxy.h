@@ -464,6 +464,22 @@ class StreamlineProxy
         return initResult == sl::Result::eOk;
     }
 
+    static bool PrepareD3D12()
+    {
+        if (_isD3D12Prepared)
+            return true;
+
+        if (State::Instance().gameQuirks & GameQuirk::DeferStreamlineUntilRenderApi)
+        {
+            // keep same DeferStreamlineUntilRenderApi behavior
+        }
+
+        _isD3D12Requested = true;
+        _isD3D12Prepared = InitStreamline(sl::RenderAPI::eD3D12);
+
+        return _isD3D12Prepared;
+    }
+
     static bool InitWithD3D12(ID3D12Device* device)
     {
         if (_isD3D12Inited)
@@ -478,7 +494,7 @@ class StreamlineProxy
 
         _isD3D12Requested = true;
 
-        if (!InitStreamline(sl::RenderAPI::eD3D12))
+        if (!PrepareD3D12())
             return false;
 
         // slSetD3DDevice moved to hkD3D12CreateDevice
@@ -612,6 +628,7 @@ class StreamlineProxy
     inline static bool _isD3D11Inited = false;
     inline static bool _isD3D12Inited = false;
     inline static bool _isD3D12Requested = false;
+    inline static bool _isD3D12Prepared = false;
     inline static bool _isVulkanInited = false;
     inline static bool _isVulkanRequested = false;
     inline static bool _isInitializing = false;

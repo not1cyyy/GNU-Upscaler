@@ -2633,8 +2633,10 @@ static void HookToDevice(ID3D12Device* InDevice)
                 }
             }
         }
-        else
+        else if (State::Instance().gameQuirks & GameQuirk::CreateSLOnThe2ndDevice)
             StreamlineProxy::InitWithD3D12(InDevice);
+        else
+            StreamlineProxy::PrepareD3D12();
     }
 }
 

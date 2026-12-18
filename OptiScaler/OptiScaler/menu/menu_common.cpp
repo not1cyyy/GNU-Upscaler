@@ -7786,7 +7786,7 @@ void MenuCommon::RenderLowLatencySettings(RenderMenuContext& ctx)
         { LowLatencyMode::AntiLagVk, "AntiLag Vk" },
         { LowLatencyMode::Reflex, "Reflex" },
         { LowLatencyMode::FpsLimiter, "FPS Limiter", "Only limits the FPS" },
-        { LowLatencyMode::LatencyFlex2, "LatencyFleX 2", "D3D12 and D3D11 on DXVK/vkd3d-proton" },
+        { LowLatencyMode::LatencyFlex2, "LatencyFleX 2", "D3D12, D3D11 on DXVK, and Vulkan" },
     };
 
     LowLatencyInput activeInput {};

@@ -1,6 +1,9 @@
 #pragma once
 #include "SysUtils.h"
 
+#include <utility>
+#include <vector>
+
 class VulkanHooks
 {
     inline static std::atomic<VkSwapchainKHR> lowLatencySwapchain = VK_NULL_HANDLE;
@@ -64,6 +67,22 @@ class VulkanHooks
 
     // vkGetDeviceProcAddr without OptiScaler's hooks
     static PFN_vkVoidFunction GetDeviceProcAddr(VkDevice device, const char* pName);
+
+    // A device the game created through the hooks (not dxvk/vkd3d-proton's), with what LatencyFleX 2 needs to know
+    struct GameDevice
+    {
+        VkInstance instance = VK_NULL_HANDLE;
+        VkPhysicalDevice physicalDevice = VK_NULL_HANDLE;
+        VkDevice device = VK_NULL_HANDLE;
+        bool timelineSemaphores = false;
+        bool calibratedTimestamps = false;
+        bool synchronization2 = false;
+        std::vector<std::pair<VkQueue, uint32_t>> queues;
+    };
+
+    static bool GetGameDevice(VkDevice device, struct GameDevice& info);
+    static bool Lfx2Capable();
+    static bool InFGCall();
 
     // vkGetInstanceProcAddr without OptiScaler's hooks
     static PFN_vkVoidFunction GetInstanceProcAddr(VkInstance instance, const char* pName);

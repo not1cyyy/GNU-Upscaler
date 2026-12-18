@@ -256,7 +256,7 @@ enum class LowLatencyMode : uint32_t
     AntiLagVk,
     Reflex,
     FpsLimiter,
-    LatencyFlex2, // OptiScaler's LatencyFleX 2, D3D12 and D3D11 on DXVK
+    LatencyFlex2, // OptiScaler's LatencyFleX 2, D3D12, D3D11 on DXVK and Vulkan
     _
 };
 
@@ -368,7 +368,7 @@ class Config
     CustomOptional<float> BabaNeuralEdgeResponse { 0.0f };
     CustomOptional<int> BabaNeuralDebugView { 0 };
     // OptiSharpen
-    CustomOptional<int> OptiSharpenModel { 3 };
+    CustomOptional<int> OptiSharpenModel { 0 };
     CustomOptional<int> OptiSharpenDebugView { 0 };
     CustomOptional<bool> OverrideSharpness { false };
     CustomOptional<float> Sharpness { 0.4f };

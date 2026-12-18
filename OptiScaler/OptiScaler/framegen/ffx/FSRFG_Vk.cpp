@@ -508,7 +508,7 @@ void FSRFG_Vk::CreateContext()
     createFg.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION;
     createFg.header.pNext = &backendDesc.header;
     createFg.displaySize = { _swapchainExtent.width, _swapchainExtent.height };
-    createFg.backBufferFormat = ffxApiGetSurfaceFormatVK(_swapchainFormat);
+    createFg.backBufferFormat = ffxApiGetSurfaceFormatVK(FfxFormat());
 
     if (_constants.displayWidth != 0 && _constants.displayHeight != 0)
         createFg.maxRenderSize = { _constants.displayWidth, _constants.displayHeight };
@@ -662,6 +662,8 @@ bool FSRFG_Vk::IsDriverVersionSelected()
 }
 
 bool FSRFG_Vk::UsesDriver() const { return _ffxSwapchain == FSR4DriverProviderVk::FgSwapchainModule(); }
+
+VkFormat FSRFG_Vk::FfxFormat() const { return UsesDriver() ? _swapchainFormat : WithoutSrgb(_swapchainFormat); }
 
 void FSRFG_Vk::DestroyFGContext()
 {
@@ -891,10 +893,10 @@ VkSemaphore FSRFG_Vk::Dispatch(const VkPresentInfoKHR* pPresentInfo)
     {
         // FFX only accepts a few formats close to the swapchain's, converting avoids that.
         // The HUD shaders change and read our copy.
-        if (hudless->format != _swapchainFormat || HudCutoffThreshold().has_value() || state.fgHudlessCompare)
+        if (hudless->format != FfxFormat() || HudCutoffThreshold().has_value() || state.fgHudlessCompare)
         {
             // Already copied by SetResource in the right format, no need for another one
-            if (auto own = OwnCopy(*hudless, (int) fIndex); own != nullptr && hudless->format == _swapchainFormat)
+            if (auto own = OwnCopy(*hudless, (int) fIndex); own != nullptr && hudless->format == FfxFormat())
             {
                 DestroyCopy(_hudlessCopies[fIndex]);
                 _hudlessTarget[fIndex] = *own;
@@ -902,7 +904,7 @@ VkSemaphore FSRFG_Vk::Dispatch(const VkPresentInfoKHR* pPresentInfo)
             }
             else
             {
-                _hudlessInCopy[fIndex] = CopyImage(cmdBuffer, *hudless, _hudlessCopies[fIndex], _swapchainFormat);
+                _hudlessInCopy[fIndex] = CopyImage(cmdBuffer, *hudless, _hudlessCopies[fIndex], FfxFormat());
                 _hudlessTarget[fIndex] = _hudlessCopies[fIndex];
             }
 
@@ -1051,6 +1053,14 @@ ffxReturnCode_t FSRFG_Vk::DispatchCallback(ffxDispatchDescFrameGeneration* param
 
     DispatchHudShaders(params);
 
+    // HACK: The swapchain describes its images as sRGB, see FfxFormat
+    params->presentColor.description.format = ffxApiGetSurfaceFormatVK(FfxFormat());
+    for (auto& output : params->outputs)
+    {
+        if (output.resource != nullptr)
+            output.description.format = params->presentColor.description.format;
+    }
+
     return _ffx->Dispatch(&_fgContext, &params->header);
 }
 
@@ -1072,7 +1082,7 @@ void FSRFG_Vk::DispatchHudShaders(ffxDispatchDescFrameGeneration* params)
     const auto hudlessLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
 
     auto presentImage = (VkImage) params->presentColor.resource;
-    auto presentInfo = GetImageInfo(presentImage, PresentView(presentImage), _swapchainFormat,
+    auto presentInfo = GetImageInfo(presentImage, PresentView(presentImage), FfxFormat(),
                                     params->presentColor.description.width, params->presentColor.description.height);
     auto presentLayout = GetLayout(params->presentColor.state);
 
@@ -1109,7 +1119,7 @@ VkImageView FSRFG_Vk::PresentView(VkImage image)
     VkImageViewCreateInfo viewInfo { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
     viewInfo.image = image;
     viewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
-    viewInfo.format = _swapchainFormat;
+    viewInfo.format = FfxFormat();
     viewInfo.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
 
     VkImageView view = VK_NULL_HANDLE;
