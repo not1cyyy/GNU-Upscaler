@@ -59,8 +59,6 @@ class Shader_Vk
     VkFormat _format = VK_FORMAT_UNDEFINED;
 
     // Base Static Helpers
-    static uint32_t FindMemoryType(VkPhysicalDevice physicalDevice, uint32_t typeFilter,
-                                   VkMemoryPropertyFlags properties);
     static bool CreateComputePipeline(VkDevice device, VkPipelineLayout pipelineLayout, VkPipeline* pipeline,
                                       const std::vector<char>& shaderCode, const char* entryPoint = "CSMain");
     static bool CreateBufferResource(VkDevice device, VkPhysicalDevice physicalDevice, VkBuffer* buffer,
@@ -96,6 +94,8 @@ class Shader_Vk
                         VkImageSubresourceRange subresourceRange);
 
   public:
+    static uint32_t FindMemoryType(VkPhysicalDevice physicalDevice, uint32_t typeFilter,
+                                   VkMemoryPropertyFlags properties);
     static VkFormat WithoutSrgb(VkFormat format);
     static VkFormat WithSrgb(VkFormat format);
     static bool IsSrgbFormat(VkFormat format);
