@@ -19,6 +19,8 @@
 #include <misc/FgVirtualVsync.h>
 #include <misc/FrameLimit.h>
 #include <misc/DeferredRelease.h>
+#include <framegen/meter/PresentPacer.h>
+#include <framegen/meter/FGMeter.h>
 
 #include <d3d11.h>
 #include <d3d12.h>
@@ -797,6 +799,12 @@ static HRESULT LocalPresent(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT 
             {
                 D3D12Hooks::HookDevice(device12);
                 cache->d3d12Hooked = true;
+            }
+
+            if (willPresent && isCurrent)
+            {
+                PresentPacer::Hook(pSwapChain);
+                FGMeter::Thumbnail(pSwapChain, cq);
             }
         }
     }

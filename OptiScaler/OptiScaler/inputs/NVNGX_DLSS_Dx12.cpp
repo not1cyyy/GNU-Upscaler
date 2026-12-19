@@ -10,6 +10,8 @@
 #include "upscalers/dlss/DLSSFeature_Dx12.h"
 
 #include <framegen/nvngx/Nvngx_FG.h>
+#include <framegen/meter/FGMeter.h>
+#include <shaders/checker_guard/CheckerGuard.h>
 #include "FG/FSR3_Dx12_FG.h"
 #include "FG/Upscaler_Inputs_Dx12.h"
 #include "FG/XeFG_Inputs_Dx12.h"
@@ -1137,11 +1139,18 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_D3D12_EvaluateFeature(ID3D12GraphicsCom
     // Native DLSS passthrough
     if (handleId < DLSS_MOD_ID_OFFSET)
     {
+        if (feature == NVSDK_NGX_Feature_SuperSampling)
+            FGMeter::OnRealFrame();
+
         if (cfg.DLSSEnabled.value_or_default() && NVNGXProxy::D3D12_EvaluateFeature() != nullptr)
         {
             LOG_DEBUG("Passthrough to native DLSS EvaluateFeature for handle {}", handleId);
+            const bool checkerCleaned =
+                feature == NVSDK_NGX_Feature_SuperSampling && CheckerGuard::BeginBeforeUpscale(InCmdList, InParameters);
             NVSDK_NGX_Result result =
                 NVNGXProxy::D3D12_EvaluateFeature()(InCmdList, InFeatureHandle, InParameters, InCallback);
+            if (checkerCleaned)
+                CheckerGuard::EndBeforeUpscale(InParameters);
             LOG_DEBUG("Native DLSS EvaluateFeature result: 0x{:X}", (uint32_t) result);
             return result;
         }
@@ -1163,8 +1172,19 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_D3D12_EvaluateFeature(ID3D12GraphicsCom
     if (lastDlssgCameraFar.has_value())
         InParameters->Set("DLSSG.CameraFar", lastDlssgCameraFar.value());
 
+    if (feature == NVSDK_NGX_Feature_SuperSampling)
+        FGMeter::OnRealFrame();
+
+    const bool checkerCleaned =
+        feature == NVSDK_NGX_Feature_SuperSampling && CheckerGuard::BeginBeforeUpscale(InCmdList, InParameters);
+
     // OptiScaler internal handling
-    return TryEvaluateOptiFeature(InCmdList, InFeatureHandle, InParameters, InCallback);
+    const NVSDK_NGX_Result optiResult = TryEvaluateOptiFeature(InCmdList, InFeatureHandle, InParameters, InCallback);
+
+    if (checkerCleaned)
+        CheckerGuard::EndBeforeUpscale(InParameters);
+
+    return optiResult;
 }
 
 #pragma endregion

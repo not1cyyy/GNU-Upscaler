@@ -272,6 +272,12 @@ bool Config::Reload(std::filesystem::path iniPath)
             FGDLSSGFramerateTargetDMFG.set_from_config(readFloat("DLSSG", "FramerateTargetDMFG"));
             FGDLSSGOverrideForceDMFG.set_from_config(readBool("DLSSG", "OverrideForceDMFG"));
             FGDLSSGForceDMFG.set_from_config(readBool("DLSSG", "ForceDMFG"));
+
+            FGDLSSGUseGameDll.set_from_config(readBool("FrameGen", "DLSSGUseGameDll"));
+            FGMeter.set_from_config(readBool("FrameGen", "Meter"));
+            FGSpeckleCleanup.set_from_config(readBool("FrameGen", "SpeckleCleanup"));
+            FGSpeckleCleanupStrength.set_from_config(readFloat("FrameGen", "SpeckleCleanupStrength"));
+            FGSpeckleCleanupDebug.set_from_config(readBool("FrameGen", "SpeckleCleanupDebug"));
         }
 
         {
@@ -1602,6 +1608,16 @@ bool Config::SaveIni()
         ini.SetValue("DLSSG", "OverrideForceDMFG",
                      GetBoolValue(Instance()->FGDLSSGOverrideForceDMFG.value_for_config()).c_str());
         ini.SetValue("DLSSG", "ForceDMFG", GetBoolValue(Instance()->FGDLSSGForceDMFG.value_for_config()).c_str());
+
+        ini.SetValue("FrameGen", "DLSSGUseGameDll",
+                     GetBoolValue(Instance()->FGDLSSGUseGameDll.value_for_config()).c_str());
+        ini.SetValue("FrameGen", "Meter", GetBoolValue(Instance()->FGMeter.value_for_config()).c_str());
+        ini.SetValue("FrameGen", "SpeckleCleanup",
+                     GetBoolValue(Instance()->FGSpeckleCleanup.value_for_config()).c_str());
+        ini.SetValue("FrameGen", "SpeckleCleanupStrength",
+                     GetFloatValue(Instance()->FGSpeckleCleanupStrength.value_for_config()).c_str());
+        ini.SetValue("FrameGen", "SpeckleCleanupDebug",
+                     GetBoolValue(Instance()->FGSpeckleCleanupDebug.value_for_config()).c_str());
     }
 
     // Reprojection

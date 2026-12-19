@@ -23,6 +23,7 @@
 #include <proxies/Streamline_Proxy.h>
 
 #include <framegen/nvngx/Nvngx_FG.h>
+#include <framegen/meter/FGMeter.h>
 #include <framegen/reprojection/Reprojection_Dx12.h>
 #include <shaders/neural_look/NL_Model.h>
 
@@ -6307,6 +6308,75 @@ void MenuCommon::RenderFrameGenerationRuntimeSettings(RenderMenuContext& ctx)
             LOG_DEBUG("Changed set FGDLSSGUseGamesReflexMarkers: {}", useGamesMarkers);
         }
         ImGui::EndDisabled();
+
+        bool useGameDlssgDll = config->FGDLSSGUseGameDll.value_or_default();
+        if (ImGui::Checkbox("Use Game's DLSS-G DLL", &useGameDlssgDll))
+        {
+            config->FGDLSSGUseGameDll = useGameDlssgDll;
+            LOG_DEBUG("Changed FGDLSSGUseGameDll: {}", useGameDlssgDll);
+        }
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Prefer the game's bundled nvngx_dlssg.dll instead of NGX's downloaded OTA version (requires restart).");
+
+        if (state.slGsyncOff != -1 || state.slVsyncOn != -1 || state.slIndependentFlip != -1)
+        {
+            const char* gsyncText = state.slGsyncOff == -1 ? "?" : (state.slGsyncOff == 0 ? "On" : "Off");
+            const char* vsyncText = state.slVsyncOn == -1 ? "?" : (state.slVsyncOn != 0 ? "On" : "Off");
+            const char* flipText = state.slIndependentFlip == -1 ? "?" : (state.slIndependentFlip != 0 ? "iFlip" : "Composed");
+            ImGui::TextDisabled("Display: G-SYNC %s (drops: %d) | V-Sync %s | %s%s%s", gsyncText, state.slGsyncSwitches,
+                                vsyncText, flipText, state.slDrsVsync[0] != 0 ? " | DRS: " : "",
+                                state.slDrsVsync[0] != 0 ? state.slDrsVsync : "");
+        }
+    }
+
+    if (ScopedCard::Shows("fg_meter_speckle"))
+    {
+        ScopedCard card { "FG Diagnostics & Pre-Upscaler Cleanup" };
+
+        bool fgMeter = config->FGMeter.value_or_default();
+        if (ImGui::Checkbox("Frame Generation Meter", &fgMeter))
+            config->FGMeter = fgMeter;
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Hooks the real swapchain Present to measure shown vs rendered FPS, pacing, duplicates, queued frames, and tear risk.");
+
+        if (fgMeter)
+        {
+            const FGMeter::Snapshot m = FGMeter::Get();
+            if (m.valid)
+            {
+                ImGui::Text("Shown: %.0f fps | Rendered: %.1f fps (x%.2f) | Queued: %d", m.shownFps, m.renderedFps,
+                            m.multiplier, m.queued);
+                ImGui::TextDisabled("On time: %.0f%% | Stacked: %.0f%% | Late: %.0f%% | Tear risk: %.0f%%",
+                                    m.onTime * 100.0, m.stacked * 100.0, m.late * 100.0, m.tearRisk * 100.0);
+                if (m.duplicatesKnown)
+                    ImGui::TextDisabled("Duplicate frames: %.0f%% | Refresh: %.0f Hz", m.duplicates * 100.0, m.refresh);
+                else
+                    ImGui::TextDisabled("Duplicate frames: n/a (scene still) | Refresh: %.0f Hz", m.refresh);
+            }
+            else
+            {
+                ImGui::TextDisabled("Waiting for frame delivery samples...");
+            }
+        }
+
+        ImGui::Separator();
+
+        bool speckleCleanup = config->FGSpeckleCleanup.value_or_default();
+        if (ImGui::Checkbox("Speckle Cleanup (Pre-Upscaler RT-AO)", &speckleCleanup))
+            config->FGSpeckleCleanup = speckleCleanup;
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Removes ray-traced AO checkerboard dots on fast camera turns before upscaling/FG while preserving foliage and silhouettes.");
+
+        if (speckleCleanup)
+        {
+            float strength = config->FGSpeckleCleanupStrength.value_or_default();
+            if (ImGui::SliderFloat("Cleanup Strength", &strength, 0.0f, 1.0f, "%.2f"))
+                config->FGSpeckleCleanupStrength = strength;
+
+            bool debugView = config->FGSpeckleCleanupDebug.value_or_default();
+            if (ImGui::Checkbox("Speckle Debug View", &debugView))
+                config->FGSpeckleCleanupDebug = debugView;
+        }
     }
 
     if (auto reprojectionOutput = state.CurrentFG();

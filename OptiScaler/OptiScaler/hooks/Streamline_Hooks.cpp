@@ -123,6 +123,39 @@ void StreamlineHooks::streamlineLogCallback(sl::LogType type, const char* msg)
     if (msg == nullptr)
         return;
 
+    // Streamline frame-pacing display status: G-SYNC on/off, V-Sync, independent flip, DRS V-Sync mode.
+    if (const char* rs = strstr(msg, "GSYNC FS OFF is "); rs != nullptr)
+    {
+        auto& st = State::Instance();
+        int value = -1;
+
+        if (sscanf_s(rs, "GSYNC FS OFF is %d", &value) == 1)
+        {
+            if (value == 1 && st.slGsyncOff == 0)
+                st.slGsyncSwitches++;
+
+            st.slGsyncOff = value;
+        }
+
+        if (const char* v = strstr(msg, "VSync enabled is "); v != nullptr && sscanf_s(v, "VSync enabled is %d", &value) == 1)
+            st.slVsyncOn = value;
+
+        if (const char* f = strstr(msg, "iFlip is "); f != nullptr && sscanf_s(f, "iFlip is %d", &value) == 1)
+            st.slIndependentFlip = value;
+
+        if (const char* d = strstr(msg, "DRS VSync mode is "); d != nullptr)
+        {
+            d += strlen("DRS VSync mode is ");
+            size_t n = 0;
+
+            while (d[n] != 0 && d[n] != ',' && n + 1 < sizeof(st.slDrsVsync))
+                n++;
+
+            memcpy(st.slDrsVsync, d, n);
+            st.slDrsVsync[n] = 0;
+        }
+    }
+
     char* trimmed_msg = trimStreamlineLog(msg);
     if (trimmed_msg != nullptr)
     {
@@ -308,7 +341,9 @@ sl::Result StreamlineHooks::hkslInit(const sl::Preferences& pref, uint64_t sdkVe
         }
     }
 
-    if (State::Instance().activeFgInput == FGInput::DLSSG || State::Instance().activeFgOutput == FGOutput::DLSSG)
+    // Do not strip DLSS-G from OptiScaler's own injected slInit request.
+    if (!State::Instance().optiSlInitInProgress &&
+        (State::Instance().activeFgInput == FGInput::DLSSG || State::Instance().activeFgOutput == FGOutput::DLSSG))
     {
         std::vector<sl::Feature> localFeaturesToLoad(pref.featuresToLoad, pref.featuresToLoad + pref.numFeaturesToLoad);
         std::erase(localFeaturesToLoad, sl::kFeatureDLSS_G);
@@ -725,6 +760,39 @@ void StreamlineHooks::streamlineLogCallback_sl1(sl1::LogType type, const char* m
     if (msg == nullptr)
         return;
 
+    // Streamline frame-pacing display status: G-SYNC on/off, V-Sync, independent flip, DRS V-Sync mode.
+    if (const char* rs = strstr(msg, "GSYNC FS OFF is "); rs != nullptr)
+    {
+        auto& st = State::Instance();
+        int value = -1;
+
+        if (sscanf_s(rs, "GSYNC FS OFF is %d", &value) == 1)
+        {
+            if (value == 1 && st.slGsyncOff == 0)
+                st.slGsyncSwitches++;
+
+            st.slGsyncOff = value;
+        }
+
+        if (const char* v = strstr(msg, "VSync enabled is "); v != nullptr && sscanf_s(v, "VSync enabled is %d", &value) == 1)
+            st.slVsyncOn = value;
+
+        if (const char* f = strstr(msg, "iFlip is "); f != nullptr && sscanf_s(f, "iFlip is %d", &value) == 1)
+            st.slIndependentFlip = value;
+
+        if (const char* d = strstr(msg, "DRS VSync mode is "); d != nullptr)
+        {
+            d += strlen("DRS VSync mode is ");
+            size_t n = 0;
+
+            while (d[n] != 0 && d[n] != ',' && n + 1 < sizeof(st.slDrsVsync))
+                n++;
+
+            memcpy(st.slDrsVsync, d, n);
+            st.slDrsVsync[n] = 0;
+        }
+    }
+
     char* trimmed_msg = trimStreamlineLog(msg);
 
     if (trimmed_msg != nullptr)
@@ -1105,7 +1173,9 @@ bool StreamlineHooks::hkdlssg_slOnPluginLoad(sl::param::IParameters* params, con
     }
 
     // Kill the DLSSG streamline swapchain hooks
-    if (State::Instance().activeFgInput == FGInput::DLSSG || State::Instance().activeFgOutput == FGOutput::DLSSG)
+    // Do not strip DLSS-G from OptiScaler's own injected slInit request.
+    if (!State::Instance().optiSlInitInProgress &&
+        (State::Instance().activeFgInput == FGInput::DLSSG || State::Instance().activeFgOutput == FGOutput::DLSSG))
     {
         if (configJson.contains("/hooks"_json_pointer))
             configJson["hooks"].clear();

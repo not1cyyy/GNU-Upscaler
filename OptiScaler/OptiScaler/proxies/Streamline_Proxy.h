@@ -435,7 +435,9 @@ class StreamlineProxy
         }
 
         _isInitializing = true;
+        State::Instance().optiSlInitInProgress = true;
         auto initResult = StreamlineProxy::Init()(pref, sl::kSDKVersion);
+        State::Instance().optiSlInitInProgress = false;
         _isInitializing = false;
 
         sl::AdapterInfo adapterInfo {};
@@ -565,7 +567,9 @@ class StreamlineProxy
         pref.flags |= sl::PreferenceFlags::eUseManualHooking;
         pref.flags |= sl::PreferenceFlags::eUseFrameBasedResourceTagging;
 
+        State::Instance().optiSlInitInProgress = true;
         auto initResult = StreamlineProxy::Init()(pref, sl::kSDKVersion);
+        State::Instance().optiSlInitInProgress = false;
 
         if (initResult == sl::Result::eOk)
         {

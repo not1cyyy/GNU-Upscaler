@@ -1537,11 +1537,14 @@ HRESULT FGHooks::FGPresent(IDXGISwapChain* This, UINT SyncInterval, UINT Flags,
 
     if (willPresent && fgFeatureActive && state.activeFgOutput == FGOutput::DLSSG)
     {
+        // DLSS-G refuses to generate unless GetCurrentBackBufferIndex was called on the swapchain this frame
+        // (eDLSSGStatusFailGetCurrentBackBufferIndexNotCalled), even when the game sends its own Reflex markers.
+        ((IDXGISwapChain4*) This)->GetCurrentBackBufferIndex();
+
         if ((!ReflexHooks::gameIsSendingMarkers() || !config->FGDLSSGUseGamesReflexMarkers.value_or_default()))
         {
             if (StreamlineProxy::PCLSetMarker() != nullptr)
             {
-                ((IDXGISwapChain4*) This)->GetCurrentBackBufferIndex();
                 const uint32_t frameId = (uint32_t) fg->FrameCount();
                 tokenResult = StreamlineProxy::GetNewFrameToken()(localToken, &frameId);
 

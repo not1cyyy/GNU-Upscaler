@@ -793,6 +793,11 @@ class Config
     CustomOptional<bool> FGDLSSGOverrideForceDMFG { false };   // Overrides game's DLSSG mode to Dynamic
     CustomOptional<bool> FGDLSSGForceDMFG { false };           // Overrides Opti's DLSSG mode to Dynamic
     CustomOptional<float> FGDLSSGFramerateTargetDMFG { 0.0f }; // 0.0 means auto-detects the display refresh rate
+    CustomOptional<bool> FGDLSSGUseGameDll { false };          // Prefer game's nvngx_dlssg.dll over NGX download
+    CustomOptional<bool> FGMeter { false };                    // Real-swapchain frame generation delivery meter
+    CustomOptional<bool> FGSpeckleCleanup { false };           // Pre-upscaler RT-AO speckle cleanup
+    CustomOptional<float> FGSpeckleCleanupStrength { 1.0f };
+    CustomOptional<bool> FGSpeckleCleanupDebug { false };
 
     // Reprojection
     CustomOptional<ReprojectionFill> ReprojectionFillMode { ReprojectionFill::Dithering };

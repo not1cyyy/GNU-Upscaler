@@ -269,6 +269,7 @@ class State
 
     // optis dlls
     HMODULE optiSlInterposer = nullptr;
+    bool optiSlInitInProgress = false;
     HMODULE optiSlCommon = nullptr;
     HMODULE optiSlDLSSG = nullptr;
     HMODULE optiSlReflex = nullptr;
@@ -335,6 +336,13 @@ class State
     bool dlssgGameDMFGSupported = false;
     sl::DLSSGMode dlssgLastSetMode = sl::DLSSGMode::eOff;
     int dlssgDetectedInterpolationCount = 0;
+
+    // Streamline display/frame-pacing telemetry ("checkGsyncAndVsync" logs): -1 unknown.
+    int slGsyncOff = -1;        // 1: G-SYNC not in use for this game right now
+    int slVsyncOn = -1;         // V-Sync on
+    int slIndependentFlip = -1; // 1: independent flip; 0: composed
+    int slGsyncSwitches = 0;    // how many times G-SYNC went from on to off
+    char slDrsVsync[32] = {};   // NVIDIA driver profile V-Sync mode
 
     // What the game requested from DLSSG when it's used as FG Input
     // This might need to get moved to Sl_Inputs
