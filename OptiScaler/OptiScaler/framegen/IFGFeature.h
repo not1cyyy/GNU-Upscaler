@@ -124,7 +124,7 @@ class IFGFeature
 
     // The frame's camera and the mouse input since its simulation start, for the reprojection of the presented frame
     // Depth and motion vector sizes are left to the caller
-    void FilloutReprojectionData(FilloutData& data, int fIndex);
+    void FilloutReprojectionData(FilloutData& data, int fIndex, uint64_t frameIdOverride = UINT64_MAX);
 
     virtual void NewFrame() = 0;
 

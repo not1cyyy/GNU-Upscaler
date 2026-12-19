@@ -62,7 +62,8 @@ cbuffer Params : register(b0)
 
     float OrbitPivotDepth; // distance to the pivot of an orbiting camera in depth units, 0 when there is none
     uint ThirdPersonProtect;
-    float2 _Pad1;
+    float MaxWarpAngleRad;
+    float _Pad1;
 };
 
 Texture2D<float3> Hudless : register(t0);

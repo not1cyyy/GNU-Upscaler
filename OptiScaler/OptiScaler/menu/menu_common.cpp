@@ -25,6 +25,7 @@
 #include <framegen/nvngx/Nvngx_FG.h>
 #include <framegen/meter/FGMeter.h>
 #include <framegen/reprojection/Reprojection_Dx12.h>
+#include <shaders/reproject/mouseInputs/InputCollection.h>
 #include <shaders/neural_look/NL_Model.h>
 
 #include <nvapi/fakenvapi.h>
@@ -234,12 +235,32 @@ template <typename T, size_t N> struct RingBuffer
         return data[(start + i) % N];
     }
 
-    float Average() const { return static_cast<float>(sum / static_cast<double>(N)); }
+    float Average() const { return count > 0 ? static_cast<float>(sum / static_cast<double>(count)) : 0.0f; }
 };
 
 const int plotWidth = 360;
 static RingBuffer<float, plotWidth> gFrameTimes;
 static RingBuffer<float, plotWidth> gUpscalerTimes;
+static RingBuffer<float, plotWidth> gSystemLatencies;
+static RingBuffer<float, plotWidth> gFrameLatencies;
+static RingBuffer<float, plotWidth> gInputLatencies;
+
+struct LatencyOverlayState
+{
+    double systemLatencyMs = 0.0;
+    double avgSystemLatencyMs = 0.0;
+    double frameLatencyMs = 0.0;
+    double avgFrameLatencyMs = 0.0;
+    double inputLatencyMs = 0.0;
+    double avgInputLatencyMs = 0.0;
+    double reprojSavedMs = 0.0;
+    double reprojGpuMs = 0.0;
+    float reprojWarpDeg = 0.0f;
+    bool reprojActive = false;
+    bool reprojLateLatch = false;
+};
+
+static LatencyOverlayState gLatencyOverlay {};
 
 // FPS overlay fonts offered in the menu, from the Windows fonts folder
 static const std::pair<const char*, const char*> overlayFonts[] = {
@@ -307,15 +328,28 @@ enum OverlayRow : int
     OverlayRow_UpscalerTime,
     OverlayRow_UpscalerTimeGraph,
     OverlayRow_LowLatency,
+    OverlayRow_SystemLatency,
+    OverlayRow_SystemLatencyGraph,
+    OverlayRow_FrameLatency,
+    OverlayRow_FrameLatencyGraph,
+    OverlayRow_InputLatency,
+    OverlayRow_InputLatencyGraph,
     OverlayRow_COUNT,
 };
 
-static const char* overlayRowKeys[] = { "fps",      "upscale",       "frametime", "frametimegraph",
-                                        "upscaler", "upscalergraph", "lowlatency" };
-static const char* overlayRowNames[] = {
-    "FPS",           "Upscale Ratio",       "Frame Time",         "Frame Time Graph",
-    "Upscaler Time", "Upscaler Time Graph", "Low Latency Timings"
+static const char* overlayRowKeys[] = {
+    "fps",           "upscale",       "frametime",       "frametimegraph",    "upscaler",
+    "upscalergraph", "lowlatency",    "systemlatency",   "systemlatencygraph", "framelatency",
+    "framelatencygraph", "inputlatency", "inputlatencygraph"
 };
+static_assert(std::size(overlayRowKeys) == OverlayRow_COUNT);
+static const char* overlayRowNames[] = {
+    "FPS",             "Upscale Ratio",         "Frame Time",          "Frame Time Graph",
+    "Upscaler Time",   "Upscaler Time Graph",   "Low Latency Timings", "System Latency",
+    "System Latency Graph", "Frame Latency",    "Frame Latency Graph", "Input Latency",
+    "Input Latency Graph"
+};
+static_assert(std::size(overlayRowNames) == OverlayRow_COUNT);
 static const char* overlayRowTips[] = {
     "The FPS, the frame generation and the upscaler, FPS Row below sets what's shown",
     "Render -> output resolution and upscale ratio, while upscaling",
@@ -324,7 +358,14 @@ static const char* overlayRowTips[] = {
     "The upscaler's last time and the average",
     "The upscaler's times of the last frames",
     "Timings of the frame from the low latency markers, while there are any",
+    "Estimated end-to-end input-to-photon system latency (shows ms saved when reprojection is active)",
+    "System latency over the last frames",
+    "Render pipeline frame latency (sim start to GPU completion / present)",
+    "Frame latency over the last frames",
+    "Effective mouse/input-to-camera latency (drops dramatically when reprojection is active)",
+    "Input latency over the last frames",
 };
+static_assert(std::size(overlayRowTips) == OverlayRow_COUNT);
 
 struct OverlayRowEntry
 {
@@ -338,12 +379,39 @@ static std::vector<OverlayRowEntry> OverlayRows(FpsOverlay type)
 {
     auto config = Config::Instance();
 
+    if (type == FpsOverlay_LatencyGraphs)
+    {
+        std::vector<OverlayRowEntry> rows;
+        for (int row = 0; row < OverlayRow_COUNT; row++)
+        {
+            bool shown = (row == OverlayRow_Fps || row == OverlayRow_Upscale || row == OverlayRow_FrameTime ||
+                          row == OverlayRow_SystemLatency || row == OverlayRow_SystemLatencyGraph ||
+                          row == OverlayRow_FrameLatency || row == OverlayRow_FrameLatencyGraph ||
+                          row == OverlayRow_InputLatency || row == OverlayRow_InputLatencyGraph);
+            if (row == OverlayRow_Upscale)
+                shown = shown && config->FpsOverlayShowRatio.value_or_default();
+            rows.push_back({ row, shown });
+        }
+        return rows;
+    }
+
     if (type != FpsOverlay_Custom)
     {
         // The lowest type that shows the row, each type shows more than the one before
         static constexpr FpsOverlay shownFrom[] = {
-            FpsOverlay_JustFPS, FpsOverlay_Simple,    FpsOverlay_Detailed,         FpsOverlay_DetailedGraph,
-            FpsOverlay_Full,    FpsOverlay_FullGraph, FpsOverlay_LowLatencyTimings
+            FpsOverlay_JustFPS,
+            FpsOverlay_Simple,
+            FpsOverlay_Detailed,
+            FpsOverlay_DetailedGraph,
+            FpsOverlay_Full,
+            FpsOverlay_FullGraph,
+            FpsOverlay_LowLatencyTimings,
+            FpsOverlay_LowLatencyTimings,
+            FpsOverlay_LatencyGraphs,
+            FpsOverlay_LowLatencyTimings,
+            FpsOverlay_LatencyGraphs,
+            FpsOverlay_LowLatencyTimings,
+            FpsOverlay_LatencyGraphs,
         };
         static_assert(std::size(shownFrom) == OverlayRow_COUNT);
 
@@ -2918,6 +2986,106 @@ void MenuCommon::UpdateFrameTimeAverages(RenderMenuContext& ctx)
 
         averageFrameTime = gFrameTimes.Average();
         averageUpscalerFT = gUpscalerTimes.Average();
+
+        // Compute system, frame, and input latency metrics for before/after reprojection comparison
+        LatencySnapshot latSnap {};
+        InputCommon::get_latency_snapshot(latSnap);
+
+        auto fg = state.CurrentFG();
+        const auto* rp = fg ? fg->GetReproject() : nullptr;
+        const auto fgMeter = FGMeter::Get();
+        const uint32_t interpolatedFrameCount =
+            (fg != nullptr && fg->IsActive() && !fg->IsPaused()) ? fg->GetInterpolatedFrameCount() : 0u;
+
+        const double safeFrameMs = (std::isfinite(frameTime) && frameTime > 0.0) ? frameTime : lastFT;
+        const double baseFrameMs =
+            std::clamp(interpolatedFrameCount > 0 ? safeFrameMs * (interpolatedFrameCount + 1) : safeFrameMs, 0.5,
+                       500.0);
+        const double lastSleepMs = std::clamp(InputCommon::peek_sleep_ms(), 0.0, baseFrameMs);
+        const double activeGpuTailMs = std::max(0.0, baseFrameMs - lastSleepMs);
+        const double reprojGpuMs = std::max(0.0, state.lastReprojectGpuMs.load(std::memory_order_relaxed));
+
+        const bool reprojActive = (fg != nullptr && fg->IsActive() && !fg->IsPaused() && fg->IsReprojectionActive() &&
+                                   rp != nullptr && !rp->IsBypassed());
+        const bool reprojLateLatch = reprojActive && rp->IsLateLatchActive();
+        const uint32_t inputLagFrames = rp ? rp->InputLagFrames() : 0u;
+
+        const uint64_t simSinceNs = fg ? fg->GetLastTimeSinceSimStartNs() : 0ULL;
+        const double simSinceMs =
+            (simSinceNs > 200'000ULL && simSinceNs < 250'000'000ULL) ? (static_cast<double>(simSinceNs) / 1'000'000.0)
+                                                                      : 0.0;
+
+        // Frame Latency: sim start to GPU completion / present
+        double frameLatMs = 0.0;
+        if (latSnap.valid && latSnap.hasRealGpuTiming && latSnap.totalPcLatencyMs > 0.0)
+            frameLatMs = latSnap.totalPcLatencyMs;
+        else if (latSnap.valid && latSnap.simToPresentMs > 0.0)
+            frameLatMs = latSnap.simToPresentMs + activeGpuTailMs;
+        else if (simSinceMs > 0.0)
+            frameLatMs = simSinceMs + activeGpuTailMs;
+        else
+            frameLatMs = baseFrameMs + std::clamp(state.lastFGPresentMs, 0.0, baseFrameMs);
+
+        if (interpolatedFrameCount > 0)
+            frameLatMs += baseFrameMs * 0.5;
+
+        // Input Latency: mouse poll -> camera reaction on screen
+        const double pollHalfMs =
+            std::clamp(InputCollection::getInstance().readAvgMousePollMs() * 0.5, 0.06, 8.0);
+        const double simAgeMs =
+            (simSinceMs > 0.0) ? simSinceMs
+                               : ((latSnap.valid && latSnap.simToPresentMs > 0.0) ? latSnap.simToPresentMs : baseFrameMs);
+        const double baseInputLatMs = pollHalfMs + simAgeMs + inputLagFrames * baseFrameMs;
+
+        double inputLatMs = baseInputLatMs;
+        if (reprojActive)
+        {
+            if (reprojLateLatch)
+                inputLatMs = pollHalfMs + reprojGpuMs;
+            else
+                inputLatMs = pollHalfMs + reprojGpuMs + std::clamp(state.lastFGPresentMs, 0.0, baseFrameMs) * 0.5;
+        }
+
+        // System Latency: full end-to-end input-to-photon latency
+        const double baseSystemLatMs = frameLatMs + pollHalfMs + inputLagFrames * baseFrameMs;
+        const double queueScanoutMs =
+            (fgMeter.valid && fgMeter.queued > 0) ? (fgMeter.queued * safeFrameMs)
+                                                  : (interpolatedFrameCount > 0 ? safeFrameMs * 0.5 : 0.0);
+
+        double systemLatMs = baseSystemLatMs;
+        double savedMs = 0.0;
+        if (reprojActive)
+        {
+            if (reprojLateLatch)
+                systemLatMs = std::min(baseSystemLatMs, pollHalfMs + reprojGpuMs + queueScanoutMs);
+            else
+                systemLatMs = std::max(
+                    inputLatMs, baseSystemLatMs - std::max(0.0, simAgeMs + inputLagFrames * baseFrameMs - reprojGpuMs));
+            savedMs = std::max(0.0, baseSystemLatMs - systemLatMs);
+        }
+
+        auto sanitize = [](double v) -> float
+        { return std::isfinite(v) ? static_cast<float>(std::clamp(v, 0.0, 500.0)) : 0.0f; };
+
+        const float sLat = sanitize(systemLatMs);
+        const float fLat = sanitize(frameLatMs);
+        const float iLat = sanitize(inputLatMs);
+
+        gSystemLatencies.Push(sLat);
+        gFrameLatencies.Push(fLat);
+        gInputLatencies.Push(iLat);
+
+        gLatencyOverlay.systemLatencyMs = sLat;
+        gLatencyOverlay.avgSystemLatencyMs = gSystemLatencies.Average();
+        gLatencyOverlay.frameLatencyMs = fLat;
+        gLatencyOverlay.avgFrameLatencyMs = gFrameLatencies.Average();
+        gLatencyOverlay.inputLatencyMs = iLat;
+        gLatencyOverlay.avgInputLatencyMs = gInputLatencies.Average();
+        gLatencyOverlay.reprojSavedMs = std::isfinite(savedMs) ? savedMs : 0.0;
+        gLatencyOverlay.reprojGpuMs = reprojGpuMs;
+        gLatencyOverlay.reprojWarpDeg = rp ? rp->LastWarpDeg() : 0.0f;
+        gLatencyOverlay.reprojActive = reprojActive;
+        gLatencyOverlay.reprojLateLatch = reprojLateLatch;
     }
 }
 
@@ -3192,6 +3360,14 @@ void MenuCommon::RenderPerformanceOverlay(RenderMenuContext& ctx)
                 double lastFrameTime = 0.0;
                 double lastUpscalerTime = 0.0;
                 double averageUpscalerTime = 0.0;
+                double systemLatency = 0.0;
+                double avgSystemLatency = 0.0;
+                double frameLatency = 0.0;
+                double avgFrameLatency = 0.0;
+                double inputLatency = 0.0;
+                double avgInputLatency = 0.0;
+                double reprojSavedMs = 0.0;
+                double reprojGpuMs = 0.0;
             };
 
             static ShownTimes shown;
@@ -3205,6 +3381,14 @@ void MenuCommon::RenderPerformanceOverlay(RenderMenuContext& ctx)
             summed.lastFrameTime += state.frameTimes.empty() ? 0.0 : state.frameTimes.back();
             summed.lastUpscalerTime += state.upscaleTimes.empty() ? 0.0 : state.upscaleTimes.back();
             summed.averageUpscalerTime += averageUpscalerFT;
+            summed.systemLatency += gLatencyOverlay.systemLatencyMs;
+            summed.avgSystemLatency += gLatencyOverlay.avgSystemLatencyMs;
+            summed.frameLatency += gLatencyOverlay.frameLatencyMs;
+            summed.avgFrameLatency += gLatencyOverlay.avgFrameLatencyMs;
+            summed.inputLatency += gLatencyOverlay.inputLatencyMs;
+            summed.avgInputLatency += gLatencyOverlay.avgInputLatencyMs;
+            summed.reprojSavedMs += gLatencyOverlay.reprojSavedMs;
+            summed.reprojGpuMs += gLatencyOverlay.reprojGpuMs;
             summedFrames++;
 
             const float updateIntervalMs = config->FpsOverlayUpdateInterval.value_or_default();
@@ -3212,9 +3396,13 @@ void MenuCommon::RenderPerformanceOverlay(RenderMenuContext& ctx)
             if (updateIntervalMs < 1.0f || shownAt <= 0.001 || now < shownAt || now - shownAt >= updateIntervalMs)
             {
                 const double frames = static_cast<double>(summedFrames);
-                shown = { summed.frameRate / frames,        summed.frameTime / frames,
-                          summed.averageFrameTime / frames, summed.lastFrameTime / frames,
-                          summed.lastUpscalerTime / frames, summed.averageUpscalerTime / frames };
+                shown = { summed.frameRate / frames,          summed.frameTime / frames,
+                          summed.averageFrameTime / frames,   summed.lastFrameTime / frames,
+                          summed.lastUpscalerTime / frames,   summed.averageUpscalerTime / frames,
+                          summed.systemLatency / frames,      summed.avgSystemLatency / frames,
+                          summed.frameLatency / frames,       summed.avgFrameLatency / frames,
+                          summed.inputLatency / frames,       summed.avgInputLatency / frames,
+                          summed.reprojSavedMs / frames,      summed.reprojGpuMs / frames };
 
                 summed = {};
                 summedFrames = 0;
@@ -3323,6 +3511,42 @@ void MenuCommon::RenderPerformanceOverlay(RenderMenuContext& ctx)
                 rows[OverlayRow_LowLatency] = OverlayLine();
                 rows[OverlayRow_LowLatency]->lowLatency = true;
             }
+
+            rows[OverlayRow_SystemLatency] = OverlayLine()
+                                                 .Label(L("System Latency: ", "SYS "))
+                                                 .Value("sysLatency", StrFmt("%.1f ms", shown.systemLatency));
+            if (averages)
+                rows[OverlayRow_SystemLatency]
+                    ->Label(L(", Avg: ", " Avg "))
+                    .Value("sysLatencyAvg", StrFmt("%.1f ms", shown.avgSystemLatency));
+            if (shown.reprojSavedMs >= 0.5)
+                rows[OverlayRow_SystemLatency]->Label(StrFmt(" (-%.1f ms)", shown.reprojSavedMs));
+
+            rows[OverlayRow_SystemLatencyGraph] = graphRow("##SystemLatencyGraph", &gSystemLatencies, 100.0f);
+
+            rows[OverlayRow_FrameLatency] = OverlayLine()
+                                                .Label(L("Frame Latency: ", "FRM "))
+                                                .Value("frmLatency", StrFmt("%.1f ms", shown.frameLatency));
+            if (averages)
+                rows[OverlayRow_FrameLatency]
+                    ->Label(L(", Avg: ", " Avg "))
+                    .Value("frmLatencyAvg", StrFmt("%.1f ms", shown.avgFrameLatency));
+            if (shown.reprojGpuMs > 0.01)
+                rows[OverlayRow_FrameLatency]->Label(StrFmt(" (Reproj %.2f ms)", shown.reprojGpuMs));
+
+            rows[OverlayRow_FrameLatencyGraph] = graphRow("##FrameLatencyGraph", &gFrameLatencies, 100.0f);
+
+            rows[OverlayRow_InputLatency] = OverlayLine()
+                                                .Label(L("Input Latency: ", "INP "))
+                                                .Value("inpLatency", StrFmt("%.1f ms", shown.inputLatency));
+            if (averages)
+                rows[OverlayRow_InputLatency]
+                    ->Label(L(", Avg: ", " Avg "))
+                    .Value("inpLatencyAvg", StrFmt("%.1f ms", shown.avgInputLatency));
+            if (gLatencyOverlay.reprojActive)
+                rows[OverlayRow_InputLatency]->Label(gLatencyOverlay.reprojLateLatch ? " [LL]" : " [CPU]");
+
+            rows[OverlayRow_InputLatencyGraph] = graphRow("##InputLatencyGraph", &gInputLatencies, 50.0f);
 
             std::vector<OverlayLine> lines;
             for (const auto& entry : overlayRows)
@@ -6384,19 +6608,24 @@ void MenuCommon::RenderFrameGenerationRuntimeSettings(RenderMenuContext& ctx)
     {
         ScopedCard card { "Reprojection Settings" };
 
-        if (reprojectionOutput->IsActive() && reprojectionOutput->GetReproject() &&
-            reprojectionOutput->GetReproject()->IsCalibrating())
+        if (auto* rp = reprojectionOutput->GetReproject(); reprojectionOutput->IsActive() && rp && rp->IsCalibrating())
         {
-            ImGui::TextColored(StatusWarn(), "Calibrating mouse sensitivity (move camera)");
+            ImGui::TextColored(StatusWarn(), "Calibrating mouse sensitivity (fit %.0f%% - move camera)",
+                               rp->CalibrationFit() * 100.0f);
         }
         else if (reprojectionOutput->IsActive() && reprojectionOutput->IsReprojectionActive())
         {
+            auto* rp = reprojectionOutput->GetReproject();
             ImGui::Text("Updated camera rotation by: %.1fms",
                         (float) reprojectionOutput->GetLastTimeSinceSimStartNs() / 1'000'000.f);
-            if (auto* rp = reprojectionOutput->GetReproject(); rp && rp->IsThirdPersonProtected())
+            if (rp)
             {
                 ImGui::SameLine();
-                ImGui::TextDisabled("(3rd person: character masked)");
+                ImGui::TextDisabled("(Warp: %.2f deg | Fit: %.0f%% | %s | %.2f ms GPU)", rp->LastWarpDeg(),
+                                    rp->CalibrationFit() * 100.0f, rp->IsLateLatchActive() ? "Late Latch" : "CPU",
+                                    state.lastReprojectGpuMs.load(std::memory_order_relaxed));
+                if (rp->IsThirdPersonProtected())
+                    ImGui::TextDisabled("3rd person: character silhouette masked");
             }
         }
         else if (reprojectionOutput->IsActive() && reprojectionOutput->GetReproject() &&
@@ -9609,7 +9838,7 @@ void MenuCommon::RenderFpsOverlaySettings(RenderMenuContext& ctx)
 
         const char* fpsType[] = {
             "Just FPS", "Simple", "Detailed", "Detailed + Graph", "Full", "Full + Graph", "Low latency timings",
-            "Custom"
+            "Custom", "Latency + Graphs"
         };
         static_assert(std::size(fpsType) == FpsOverlay_COUNT);
         const auto currentType = config->FpsOverlayType.value_or_default();

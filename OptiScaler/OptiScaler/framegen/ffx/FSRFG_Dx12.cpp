@@ -642,42 +642,36 @@ ffxReturnCode_t FSRFG_Dx12::PresentCallback(ffxCallbackDescFrameGenerationPresen
 
     std::lock_guard<std::mutex> callbackLock(_callbackResourceMutex);
 
-    auto mouseDeltaSimToSim = InputCollection::getInstance().readSimsDelta(_frameCount);
-    auto mouseDeltaSinceSim = InputCollection::getInstance().readDeltaSinceSim(_frameCount);
+    const uint64_t targetFrameId = params->frameID;
+    auto& input = InputCollection::getInstance();
+    auto mouseDeltaSimToSim = input.readSimsDelta(targetFrameId);
+    auto mouseDeltaSinceSim = input.readDeltaSinceSim(targetFrameId);
+    auto simStartMouse = input.readCumulativeAtSim(targetFrameId);
     LOG_DEBUG("pre mouseDeltaSinceSim: x:{}, y:{}", mouseDeltaSinceSim.x, mouseDeltaSinceSim.y);
 
     if (params->isGeneratedFrame)
     {
-        _deltaSimToFake[fIndex] = { mouseDeltaSinceSim, Util::GetTimestamp() };
+        const uint64_t prevFrameId = targetFrameId > 0 ? targetFrameId - 1 : 0;
+        const auto prevCum = input.readCumulativeAtSim(prevFrameId);
+        const int32_t halfDx =
+            static_cast<int32_t>(static_cast<uint32_t>(simStartMouse.x) - static_cast<uint32_t>(prevCum.x)) / 2;
+        const int32_t halfDy =
+            static_cast<int32_t>(static_cast<uint32_t>(simStartMouse.y) - static_cast<uint32_t>(prevCum.y)) / 2;
+        simStartMouse = { static_cast<int32_t>(static_cast<uint32_t>(prevCum.x) + static_cast<uint32_t>(halfDx)),
+                          static_cast<int32_t>(static_cast<uint32_t>(prevCum.y) + static_cast<uint32_t>(halfDy)) };
 
-        _timeSinceSimStart = _deltaSimToFake[fIndex].second - mouseDeltaSinceSim.startTimestampNs;
-        LOG_DEBUG("_timeSinceSimStart :{}", (float) _timeSinceSimStart / 1'000'000);
-
-        mouseDeltaSimToSim = InputCollection::getInstance().readSimsDelta(_frameCount);
-        mouseDeltaSinceSim = InputCollection::getInstance().readDeltaSinceSim(_frameCount - 1);
-
+        mouseDeltaSinceSim = input.readDeltaSinceSim(prevFrameId);
         // Half the motion already shown
         mouseDeltaSinceSim -= mouseDeltaSimToSim / 2;
+
+        if (mouseDeltaSinceSim.startTimestampNs > 0)
+            _timeSinceSimStart = Util::GetTimestamp() - mouseDeltaSinceSim.startTimestampNs;
+        LOG_DEBUG("_timeSinceSimStart :{}", (float) _timeSinceSimStart / 1'000'000);
     }
-    else if (_deltaSimToFake[fIndex].second != 0)
+    else
     {
-        // We ignore the read mouseDeltaSinceSim
-
-        auto& deltaToPrevFake = _deltaSimToFake[fIndex];
-        auto timeDiffPrev = (double) (deltaToPrevFake.second - deltaToPrevFake.first.startTimestampNs) / 1'000'000;
-        auto timeDeltaFromFake = (double) (Util::GetTimestamp() - deltaToPrevFake.second) / 1'000'000;
-
-        // we dont have mouse data for the "_ftDelta[fIndex] / 2" that happens after this function is called but
-        // before the image is presented
-        auto timeDiffCurrent = timeDiffPrev + _ftDelta[fIndex] / 2 - timeDeltaFromFake;
-
-        if (timeDiffPrev > 0.1)
-        {
-            double ratio = std::clamp(timeDiffCurrent / timeDiffPrev, 0.0, 2.5);
-            mouseDeltaSinceSim *= ratio;
-        }
-
-        _deltaSimToFake[fIndex].second = 0;
+        if (mouseDeltaSinceSim.startTimestampNs > 0)
+            _timeSinceSimStart = Util::GetTimestamp() - mouseDeltaSinceSim.startTimestampNs;
     }
 
     LOG_DEBUG("post mouseDeltaSinceSim: x:{}, y:{}", mouseDeltaSinceSim.x, mouseDeltaSinceSim.y);
@@ -739,11 +733,12 @@ ffxReturnCode_t FSRFG_Dx12::PresentCallback(ffxCallbackDescFrameGenerationPresen
             ReprojectionParams reprojectionParams {};
 
             FilloutData data {};
-            FilloutReprojectionData(data, (int) fIndex);
+            FilloutReprojectionData(data, (int) fIndex, targetFrameId);
 
             data.mouseDeltaSinceSim = mouseDeltaSinceSim;
             data.mouseDeltaSimToSim = mouseDeltaSimToSim;
-            data.lateLatch = false; // FSRFG computes per-frame deltas for real vs generated frames
+            data.simStartMouse = simStartMouse;
+            data.lateLatch = Config::Instance()->ReprojectionLateLatch.value_or_default();
             data.fakeFrame = params->isGeneratedFrame;
 
             if (data.screenWidth == 0 || data.screenHeight == 0)
@@ -792,6 +787,14 @@ ffxReturnCode_t FSRFG_Dx12::PresentCallback(ffxCallbackDescFrameGenerationPresen
             reprojected = _reproject->Dispatch(cmdList, reprojectionParams, realPresentResource, realPresentState,
                                                backBufferResource, backBufferState, hudlessRes, hudless->state,
                                                depthRes, depth->state, velocityRes, velocityState);
+
+            if (_gameCommandQueue != nullptr)
+            {
+                if (auto gpuMs = _reproject->ReadGpuTime(_gameCommandQueue))
+                    State::Instance().lastReprojectGpuMs.store(*gpuMs, std::memory_order_relaxed);
+            }
+            if (!reprojected)
+                State::Instance().lastReprojectGpuMs.store(0.0, std::memory_order_relaxed);
         }
     }
 

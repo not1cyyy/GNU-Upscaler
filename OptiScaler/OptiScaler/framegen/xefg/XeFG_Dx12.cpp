@@ -1558,7 +1558,8 @@ bool XeFG_Dx12::Present()
         fIndex < BUFFER_COUNT)
     {
         auto mouseDeltaSinceSim = InputCollection::getInstance().readDeltaSinceSim(_frameCount);
-        _timeSinceSimStart = Util::GetTimestamp() - mouseDeltaSinceSim.startTimestampNs;
+        if (mouseDeltaSinceSim.startTimestampNs > 0)
+            _timeSinceSimStart = Util::GetTimestamp() - mouseDeltaSinceSim.startTimestampNs;
 
         auto hudless = GetResource(FG_ResourceType::HudlessColor, fIndex);
         auto depth = GetResource(FG_ResourceType::Depth, fIndex);
@@ -1615,9 +1616,17 @@ bool XeFG_Dx12::Present()
                     }
 
                     _reproject->FilloutStruct(data, reprojectionParams);
-                    _reproject->Dispatch((IDXGISwapChain3*) _swapChain, commandList, reprojectionParams,
-                                         hudless->GetResource(), hudless->state, depthRes, depth->state, velocityRes,
-                                         velocityState);
+                    const bool reprojected = _reproject->Dispatch(
+                        (IDXGISwapChain3*) _swapChain, commandList, reprojectionParams, hudless->GetResource(),
+                        hudless->state, depthRes, depth->state, velocityRes, velocityState);
+
+                    if (_gameCommandQueue != nullptr)
+                    {
+                        if (auto gpuMs = _reproject->ReadGpuTime(_gameCommandQueue))
+                            State::Instance().lastReprojectGpuMs.store(*gpuMs, std::memory_order_relaxed);
+                    }
+                    if (!reprojected)
+                        State::Instance().lastReprojectGpuMs.store(0.0, std::memory_order_relaxed);
 
                     _reprojectionActive = !_reproject->IsBypassed();
                 }

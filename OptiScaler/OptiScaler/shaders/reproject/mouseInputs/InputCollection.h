@@ -63,8 +63,12 @@ class InputCollection
     std::shared_mutex simDeltasMutex;
 
     InputDelta simToPresentDeltas[8] {};
+    uint64_t slotFrameIds[8] = { UINT64_MAX, UINT64_MAX, UINT64_MAX, UINT64_MAX,
+                                 UINT64_MAX, UINT64_MAX, UINT64_MAX, UINT64_MAX };
     InputDelta inProgressSimToSimDelta {}; // assumes only one in-flight sim
     InputDelta simToSimDeltas[8] {};       // just for reading
+    uint64_t simToSimFrameIds[8] = { UINT64_MAX, UINT64_MAX, UINT64_MAX, UINT64_MAX,
+                                     UINT64_MAX, UINT64_MAX, UINT64_MAX, UINT64_MAX };
 
     // Running total of all mouse movement, wraps around, only differences between two values are meaningful
     uint32_t cumulativeX = 0;
@@ -74,10 +78,17 @@ class InputCollection
     // The same sim start can be reported by Streamline and by the Reflex marker it sends
     uint64_t lastSimFrameId = UINT64_MAX;
 
+    std::atomic<uint64_t> lastMouseEventNs { 0 };
+    std::atomic<double> avgMousePollMs { 1.0 };
+    std::atomic<uint64_t> lastSimStartNs { 0 };
+    std::atomic<uint64_t> atomicCumulativePacked { 0 };
+
     // GPU visible memory that gets the running total written on every mouse event (late latching)
     std::vector<volatile uint64_t*> liveSinks;
 
     void writeLiveSinks();
+    int findSlotLocked(uint64_t frameId) const;
+    int findSimToSimSlotLocked(uint64_t frameId) const;
 
   public:
     static InputCollection& getInstance()
@@ -99,6 +110,12 @@ class InputCollection
 
     // Returns the running mouse total at sim start of the provided frame id
     DirectX::XMINT2 readCumulativeAtSim(uint64_t frameId);
+
+    // Lock-free telemetry and live mouse cumulative getters
+    DirectX::XMINT2 readLiveCumulative() const;
+    uint64_t readLastMouseEventNs() const { return lastMouseEventNs.load(std::memory_order_relaxed); }
+    double readAvgMousePollMs() const { return avgMousePollMs.load(std::memory_order_relaxed); }
+    uint64_t readLastSimStartNs() const { return lastSimStartNs.load(std::memory_order_relaxed); }
 
     // sink has to point to 8 bytes of persistently mapped memory, gets the running total as int2
     void registerLiveSink(void* sink);

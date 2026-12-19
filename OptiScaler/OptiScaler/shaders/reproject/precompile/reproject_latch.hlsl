@@ -36,6 +36,32 @@ cbuffer Params : register(b0)
 
     int2 MouseDelta;
     int2 SimStartMouse;
+
+    float4 CameraDelta;
+
+    float CameraNear;
+    float CameraFar; // 0 = infinite
+    uint CacheSize;
+    float InvCacheSize;
+
+    uint CacheEnabled;
+    uint CacheReset;
+    float CacheDecay;
+    float CacheMaxDistance;
+
+    float4 PrevViewX;
+    float4 PrevViewY;
+    float4 PrevViewZ;
+    float4 PrevViewMove;
+
+    float2 MvToUv;
+    uint MvWidth;
+    uint MvHeight;
+
+    float OrbitPivotDepth;
+    uint ThirdPersonProtect;
+    float MaxWarpAngleRad;
+    float _Pad1;
 };
 
 // Running mouse total, written by the CPU on every mouse event
@@ -72,6 +98,14 @@ void CSMain(uint3 dispatchThreadID : SV_DispatchThreadID)
     float2 mouse = float2(delta) * PixelAngle;
     float yaw = mouse.x * Calibration.x + mouse.y * Calibration.y;
     float pitch = mouse.x * Calibration.z + mouse.y * Calibration.w;
+
+    float angleMag = length(float2(yaw, pitch));
+    if (MaxWarpAngleRad > 0.0f && angleMag > MaxWarpAngleRad)
+    {
+        float clampScale = MaxWarpAngleRad / angleMag;
+        yaw *= clampScale;
+        pitch *= clampScale;
+    }
 
     float3x3 viewToWorld = float3x3(CameraRight.xyz, CameraUp.xyz, CameraForward.xyz);
     float3x3 rotPitch = RotationNormal(CameraRight.xyz, pitch * PitchSign);

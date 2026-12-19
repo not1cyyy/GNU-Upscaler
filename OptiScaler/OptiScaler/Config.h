@@ -192,6 +192,7 @@ enum FpsOverlay : uint32_t
     FpsOverlay_FullGraph,
     FpsOverlay_LowLatencyTimings,
     FpsOverlay_Custom, // FpsOverlayRows and FpsOverlayFpsRow
+    FpsOverlay_LatencyGraphs,
     FpsOverlay_COUNT,
 };
 

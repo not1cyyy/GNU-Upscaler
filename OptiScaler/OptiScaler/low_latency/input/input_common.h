@@ -48,6 +48,17 @@ struct TimingData
     std::optional<TimingEntry> gpuRender;
 };
 
+struct LatencySnapshot
+{
+    bool valid = false;
+    bool hasRealGpuTiming = false;
+    double simToPresentMs = 0.0;
+    double gpuRenderTailMs = 0.0;
+    double totalPcLatencyMs = 0.0;
+    double simDurationMs = 0.0;
+    uint64_t frameId = 0;
+};
+
 class InputCommon
 {
     static std::atomic<std::shared_ptr<LowLatencyTech>> currently_active_tech;
@@ -152,6 +163,7 @@ class InputCommon
     // The reports of the markers OptiScaler tracked, NVAPI_BUFFER_SIZE of them, oldest first
     static InputResult get_frame_reports(const InputContext& inputContext, IUnknown* pDev, FrameReport* reports);
     static bool get_timing_data(TimingData& timingDataOut);
+    static bool get_latency_snapshot(LatencySnapshot& out);
     static uint64_t get_last_present_start_frame_id() { return last_present_start_frame_id; };
     static flag_set<LowLatencyInput> get_avaliable_inputs() { return avaliableInputs; };
     static LowLatencyMode active_output() { return activeOutput; }

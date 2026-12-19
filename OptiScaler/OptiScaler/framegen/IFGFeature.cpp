@@ -350,16 +350,17 @@ int IFGFeature::GetMaxInterpolationCount() const { return _maxInterpolationCount
 
 bool IFGFeature::GetDMFGSupport() const { return _supportsDMFG; }
 
-void IFGFeature::FilloutReprojectionData(FilloutData& data, int fIndex)
+void IFGFeature::FilloutReprojectionData(FilloutData& data, int fIndex, uint64_t frameIdOverride)
 {
     auto& input = InputCollection::getInstance();
     auto previousIndex = (fIndex + BUFFER_COUNT - 1) % BUFFER_COUNT;
+    const uint64_t fid = (frameIdOverride != UINT64_MAX) ? frameIdOverride : _frameCount;
 
     data.diffThreshold = 0.01f;
-    data.mouseDeltaSinceSim = input.readDeltaSinceSim(_frameCount);
-    data.mouseDeltaSimToSim = input.readSimsDelta(_frameCount);
+    data.mouseDeltaSinceSim = input.readDeltaSinceSim(fid);
+    data.mouseDeltaSimToSim = input.readSimsDelta(fid);
     data.lateLatch = Config::Instance()->ReprojectionLateLatch.value_or_default();
-    data.simStartMouse = input.readCumulativeAtSim(_frameCount);
+    data.simStartMouse = input.readCumulativeAtSim(fid);
     data.screenWidth = (uint32_t) _interpolationWidth[fIndex];
     data.screenHeight = (uint32_t) _interpolationHeight[fIndex];
     data.invertedDepth = _constants.flags[FG_Flags::InvertedDepth];
@@ -379,7 +380,7 @@ void IFGFeature::FilloutReprojectionData(FilloutData& data, int fIndex)
     std::memcpy(data.cameraPrevRight, _cameraRight[previousIndex], 3 * sizeof(float));
     std::memcpy(data.cameraPrevPosition, _cameraPosition[previousIndex], 3 * sizeof(float));
 
-    data.frameId = _frameCount;
+    data.frameId = fid;
     data.reset = _reset[fIndex] != 0;
 
     data.mvScaleX = _mvScaleX[fIndex];

@@ -417,6 +417,7 @@ void Reproject::FilloutStruct(FilloutData data, ReprojectionParams& params)
     }
 
     params.LateLatch = (data.lateLatch && !_bypass && !useCameraFollow) ? 1 : 0;
+    params.MaxWarpAngleRad = maxAngleRad;
 
     // Clamp CPU-supplied delta to MaxAngleDeg so sudden spikes never smear screen edges
     if (params.LateLatch == 0 && pixelAngle > 0.0f && (finalMouseDelta.x != 0 || finalMouseDelta.y != 0))
@@ -433,6 +434,32 @@ void Reproject::FilloutStruct(FilloutData data, ReprojectionParams& params)
 
     params.MouseDelta = finalMouseDelta;
     params.SimStartMouse = simStartMouse;
+
+    _lastCalibrationFit.store(calibration.Fit(), std::memory_order_relaxed);
+    _lastInputLag.store(_inputLag, std::memory_order_relaxed);
+    _lastLateLatchActive.store(params.LateLatch != 0, std::memory_order_relaxed);
+
+    if (_bypass || pixelAngle <= 0.0f)
+    {
+        _lastWarpDeg.store(0.0f, std::memory_order_relaxed);
+    }
+    else
+    {
+        XMINT2 usedDelta = finalMouseDelta;
+        if (params.LateLatch != 0)
+        {
+            const auto live = InputCollection::getInstance().readLiveCumulative();
+            usedDelta = { static_cast<int32_t>(static_cast<uint32_t>(live.x) - static_cast<uint32_t>(simStartMouse.x)),
+                          static_cast<int32_t>(static_cast<uint32_t>(live.y) - static_cast<uint32_t>(simStartMouse.y)) };
+        }
+
+        const float yaw =
+            (usedDelta.x * pixelAngle) * params.Calibration.x + (usedDelta.y * pixelAngle) * params.Calibration.y;
+        const float pitch =
+            (usedDelta.x * pixelAngle) * params.Calibration.z + (usedDelta.y * pixelAngle) * params.Calibration.w;
+        const float angleRad = std::min(std::hypot(yaw, pitch), maxAngleRad);
+        _lastWarpDeg.store(angleRad * (180.0f / std::numbers::pi_v<float>), std::memory_order_relaxed);
+    }
 
     // Direction cache, starts over after a bypass as it would only hold the 3rd person character
     params.CacheEnabled = (Config::Instance()->ReprojectionDirectionCache.value_or_default() && !_bypass) ? 1 : 0;

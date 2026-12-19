@@ -426,6 +426,7 @@ class State
     // Time the game's last present to the FG swapchain took, with the FPS limiter's sleep (V-Sync, a full queue)
     double lastFGPresentMs = 0.0;
     double lastUpscalerGpuMs = 0.0;
+    std::atomic<double> lastReprojectGpuMs { 0.0 };
     double lastLimiterSleepMs = 0.0;
     double lastActiveFrameMs = 0.0;
     bool adfgClamped = false;

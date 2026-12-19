@@ -60,7 +60,8 @@ cbuffer Params : register(b0)
 
     float OrbitPivotDepth;
     uint ThirdPersonProtect;
-    float2 _Pad1;
+    float MaxWarpAngleRad;
+    float _Pad1;
 };
 
 Texture2D<float> Depth : register(t2);
@@ -166,50 +167,73 @@ bool IsThirdPersonCharacter(int2 p)
     return silhouette;
 }
 
+// Shared row tile for 1x-per-pixel classification + LDS horizontal dilation (supports radius 0..8)
+groupshared uint s_RowMask[16][32];
+
 // Depth mask prepass, horizontal part
 // Thresholds depth (or detects 3rd-person character silhouette) and expands the cutout by CutoffExpandPx along X
 // With CutoffExpandPx == 0 the vertical pass is skipped and the result goes straight to the final mask
 [numthreads(16, 16, 1)]
-void CSMain(uint3 dispatchThreadID : SV_DispatchThreadID)
+void CSMain(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV_GroupThreadID, uint3 groupID : SV_GroupID)
 {
     int2 pixelCoord = int2(dispatchThreadID.xy);
+    int maxX = int(DepthWidth) - 1;
+
+    if (ThirdPersonProtect != 0 && OrbitPivotDepth > 0.0f && CameraNear > 0.0f)
+    {
+        int r = clamp(int(CutoffExpandPx), 0, 8);
+        int tileW = 16 + 2 * r;
+        int rowY = int(groupID.y * 16 + groupThreadID.y);
+        int baseX = int(groupID.x * 16) - r;
+        bool rowValid = rowY < int(DepthHeight);
+
+        int lx0 = int(groupThreadID.x);
+        int sx0 = clamp(baseX + lx0, 0, maxX);
+        s_RowMask[groupThreadID.y][lx0] = (rowValid && IsThirdPersonCharacter(int2(sx0, rowY))) ? 1u : 0u;
+
+        int lx1 = lx0 + 16;
+        if (lx1 < tileW)
+        {
+            int sx1 = clamp(baseX + lx1, 0, maxX);
+            s_RowMask[groupThreadID.y][lx1] = (rowValid && IsThirdPersonCharacter(int2(sx1, rowY))) ? 1u : 0u;
+        }
+
+        GroupMemoryBarrierWithGroupSync();
+
+        if (pixelCoord.x >= int(DepthWidth) || pixelCoord.y >= int(DepthHeight))
+            return;
+
+        uint hit = 0u;
+        for (int dx = -r; dx <= r; ++dx)
+            hit |= s_RowMask[groupThreadID.y][lx0 + r + dx];
+
+        float mask = hit != 0u ? 1.0f : 0.0f;
+
+        if (r == 0)
+            DepthMaskOut[pixelCoord] = mask;
+        else
+            DepthMaskTempOut[pixelCoord] = mask;
+        return;
+    }
 
     if (pixelCoord.x >= int(DepthWidth) || pixelCoord.y >= int(DepthHeight))
         return;
 
     int radius = int(CutoffExpandPx);
-    int maxX = int(DepthWidth) - 1;
-    bool isCutout = false;
 
-    if (ThirdPersonProtect != 0 && OrbitPivotDepth > 0.0f && CameraNear > 0.0f)
+    // Cutout if any depth in the window crosses the cutoff, so only min/max is needed
+    float minDepth = 1.0f;
+    float maxDepth = 0.0f;
+
+    for (int x = -radius; x <= radius; ++x)
     {
-        for (int x = -radius; x <= radius; ++x)
-        {
-            int sampleX = clamp(pixelCoord.x + x, 0, maxX);
-            if (IsThirdPersonCharacter(int2(sampleX, pixelCoord.y)))
-            {
-                isCutout = true;
-                break;
-            }
-        }
-    }
-    else
-    {
-        // Cutout if any depth in the window crosses the cutoff, so only min/max is needed
-        float minDepth = 1.0f;
-        float maxDepth = 0.0f;
-
-        for (int x = -radius; x <= radius; ++x)
-        {
-            int sampleX = clamp(pixelCoord.x + x, 0, maxX);
-            float d = Depth.Load(int3(sampleX, pixelCoord.y, 0));
-            minDepth = min(minDepth, d);
-            maxDepth = max(maxDepth, d);
-        }
-
-        isCutout = InvertedDepth ? (maxDepth > DepthCutoff) : (minDepth < DepthCutoff);
+        int sampleX = clamp(pixelCoord.x + x, 0, maxX);
+        float d = Depth.Load(int3(sampleX, pixelCoord.y, 0));
+        minDepth = min(minDepth, d);
+        maxDepth = max(maxDepth, d);
     }
 
+    bool isCutout = InvertedDepth ? (maxDepth > DepthCutoff) : (minDepth < DepthCutoff);
     float mask = isCutout ? 1.0f : 0.0f;
 
     if (radius == 0)

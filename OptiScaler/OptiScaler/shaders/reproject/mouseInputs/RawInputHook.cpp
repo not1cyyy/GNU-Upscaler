@@ -158,7 +158,14 @@ LRESULT RawInputHook::HiddenWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
         if (dwSize > 0)
         {
-            LPBYTE lpb = new BYTE[dwSize];
+            BYTE stackBuf[256];
+            LPBYTE heapBuf = nullptr;
+            LPBYTE lpb = stackBuf;
+            if (dwSize > sizeof(stackBuf))
+            {
+                heapBuf = new BYTE[dwSize];
+                lpb = heapBuf;
+            }
             if (o_GetRawInputData((HRAWINPUT) lp, RID_INPUT, lpb, &dwSize, sizeof(RAWINPUTHEADER)) == dwSize)
             {
                 RAWINPUT* raw = (RAWINPUT*) lpb;
@@ -199,9 +206,9 @@ LRESULT RawInputHook::HiddenWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                             while (events.size() > 64)
                                 events.erase(events.begin());
                         }
-
-                        InputCollection::getInstance().addNewDelta({ mouse.lLastX, mouse.lLastY });
                     }
+
+                    InputCollection::getInstance().addNewDelta({ mouse.lLastX, mouse.lLastY });
 
                     if (fakeHandle != nullptr)
                     {
@@ -210,7 +217,7 @@ LRESULT RawInputHook::HiddenWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     }
                 }
             }
-            delete[] lpb;
+            delete[] heapBuf;
         }
     }
     return DefWindowProc(hwnd, msg, wp, lp);

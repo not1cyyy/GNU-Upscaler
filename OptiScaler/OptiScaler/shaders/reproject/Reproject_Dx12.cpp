@@ -323,11 +323,15 @@ Reproject_Dx12::Reproject_Dx12(std::string InName, ID3D12Device* InDevice) : Sha
         return;
     }
 
-    if (!CreateComputePipeline(InDevice, &_latchPipeline, reproject_latch_cso, sizeof(reproject_latch_cso),
-                               latchShaderCode.c_str()))
     {
-        LOG_ERROR("[{0}] Failed to create latch compute pipeline", _name);
-        return;
+        ComPtr<ID3DBlob> blob;
+        blob.Attach(CompileShader(latchShaderCode.c_str(), "CSMain", "cs_5_0"));
+        if (!CreateComputeShader(InDevice, _rootSignature, &_latchPipeline, blob.Get(),
+                                 CD3DX12_SHADER_BYTECODE(reproject_latch_cso, sizeof(reproject_latch_cso))))
+        {
+            LOG_ERROR("[{0}] Failed to create latch compute pipeline", _name);
+            return;
+        }
     }
 
     if (!CreateComputePipeline(InDevice, &_cachePipeline, reproject_cache_cso, sizeof(reproject_cache_cso),
@@ -462,26 +466,110 @@ bool Reproject_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ReprojectionPa
     if (!Config::Instance()->ReprojectionDirectionCache.value_or_default() && _cacheColor[0] != nullptr)
         ReleaseCacheResources();
     auto plan = PlanDispatch(params, cacheReady, velocity != nullptr);
+    const bool skipWarp = IsBypassed() && !params.ShowStaticElements;
+
+    if (skipWarp && !plan.statsUpdate)
+        return false;
+
     const bool bindVelocity = plan.statsUpdate || (params.ThirdPersonProtect != 0 && velocity != nullptr);
+    auto presentDesc = realPresent->GetDesc();
 
-    ResourceBarrier(cmdList, currentBuffer, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
-    ResourceBarrier(cmdList, realPresent, realPresentState, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    // Minimal stats-only fast path while bypassed (e.g. calibrating or cursor paused)
+    if (skipWarp && plan.statsUpdate)
+    {
+        ResourceBarrier(cmdList, depth, depthState, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        if (bindVelocity)
+            ResourceBarrier(cmdList, velocity, velocityState, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
 
-    cmdList->CopyResource(currentBuffer, realPresent);
+        CreateShaderResourceView(_device, depth, currentHeap.GetSrvCPU(2));
+        CreateShaderResourceView(_device, _depthMask, currentHeap.GetSrvCPU(4));
+        CreateShaderResourceView(_device, _depthMaskTemp, currentHeap.GetSrvCPU(5));
+        CreateUnorderedAccessView(_device, _depthMaskTemp, currentHeap.GetUavCPU(1), 0);
+        CreateUnorderedAccessView(_device, _depthMask, currentHeap.GetUavCPU(2), 0);
+        CreateShaderResourceView(_device, velocity, currentHeap.GetSrvCPU(10));
 
-    // Make sure present is in D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+        D3D12_UNORDERED_ACCESS_VIEW_DESC statsUavDesc {};
+        statsUavDesc.Format = DXGI_FORMAT_UNKNOWN;
+        statsUavDesc.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+        statsUavDesc.Buffer.NumElements = StatsCount;
+        statsUavDesc.Buffer.StructureByteStride = sizeof(uint32_t);
+        _device->CreateUnorderedAccessView(_statsOutput, nullptr, &statsUavDesc, currentHeap.GetUavCPU(6));
+
+        if (!CreateConstantsBuffer(_device, _constantBuffers[_counter], params, currentHeap.GetCbvCPU(0)))
+        {
+            ResourceBarrier(cmdList, depth, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, depthState);
+            if (bindVelocity)
+                ResourceBarrier(cmdList, velocity, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, velocityState);
+            return false;
+        }
+
+        ID3D12DescriptorHeap* heaps[] = { currentHeap.GetHeapCSU() };
+        cmdList->SetDescriptorHeaps(_countof(heaps), heaps);
+        cmdList->SetComputeRootSignature(_rootSignature);
+        cmdList->SetComputeRootDescriptorTable(0, currentHeap.GetTableGPUStart());
+
+        UINT maskDispatchWidth = (params.DepthWidth + InNumThreadsX - 1) / InNumThreadsX;
+        UINT maskDispatchHeight = (params.DepthHeight + InNumThreadsY - 1) / InNumThreadsY;
+
+        cmdList->SetPipelineState(_maskPipelineH);
+        cmdList->Dispatch(maskDispatchWidth, maskDispatchHeight, 1);
+
+        if (params.CutoffExpandPx > 0)
+        {
+            ResourceBarrier(cmdList, _depthMaskTemp, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            cmdList->SetPipelineState(_maskPipelineV);
+            cmdList->Dispatch(maskDispatchWidth, maskDispatchHeight, 1);
+            ResourceBarrier(cmdList, _depthMaskTemp, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        }
+
+        ResourceBarrier(cmdList, _depthMask, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+
+        cmdList->SetPipelineState(_statsPipeline);
+        cmdList->Dispatch(1, 1, 1);
+
+        ResourceBarrier(cmdList, _statsOutput, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        cmdList->CopyResource(_statsReadback[plan.statsSlot], _statsOutput);
+        ResourceBarrier(cmdList, _statsOutput, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+
+        PlanRecorded(plan);
+
+        ResourceBarrier(cmdList, depth, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, depthState);
+        if (bindVelocity)
+            ResourceBarrier(cmdList, velocity, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, velocityState);
+        ResourceBarrier(cmdList, _depthMask, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        return false;
+    }
+
+    const bool needPresentCopy = params.ScreenWidth < presentDesc.Width || params.ScreenHeight < presentDesc.Height;
+    if (needPresentCopy)
+    {
+        ResourceBarrier(cmdList, currentBuffer, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+        ResourceBarrier(cmdList, realPresent, realPresentState, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        cmdList->CopyResource(currentBuffer, realPresent);
+        ResourceBarrier(cmdList, realPresent, D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        ResourceBarrier(cmdList, currentBuffer, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    }
+    else
+    {
+        ResourceBarrier(cmdList, realPresent, realPresentState, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        ResourceBarrier(cmdList, currentBuffer, D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    }
+
+    // Make sure inputs are in D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
     if (fakePresent)
         ResourceBarrier(cmdList, fakePresent, fakePresentState, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    ResourceBarrier(cmdList, realPresent, D3D12_RESOURCE_STATE_COPY_SOURCE,
-                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     ResourceBarrier(cmdList, hudless, hudlessState, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     ResourceBarrier(cmdList, depth, depthState, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     if (bindVelocity)
         ResourceBarrier(cmdList, velocity, velocityState, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    ResourceBarrier(cmdList, currentBuffer, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 
     // Create views
-    auto presentDesc = realPresent->GetDesc();
 
     // Hudless is often a typeless version of the present format (Cyberpunk: R8G8B8A8_TYPELESS vs R8G8B8A8_UNORM),
     // viewing it as present keeps the same encoding, anything else gets its own format as it can't be cast

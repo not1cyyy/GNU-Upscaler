@@ -17,6 +17,7 @@
 #include <inputs/FG/XeFG_Inputs_Dx12.h>
 #include <framegen/IFGFeature_Dx12.h>
 #include <nvapi/fakenvapi.h>
+#include <shaders/reproject/mouseInputs/InputCollection.h>
 
 #include <deque>
 
@@ -711,6 +712,9 @@ InputResult InputCommon::set_marker(const InputContext& inputContext, IUnknown* 
     if (marker_params.marker_type == MarkerType::PRESENT_START)
         last_present_start_frame_id = marker_params.frame_id;
 
+    if (marker_params.marker_type == MarkerType::SIMULATION_START && marker_params.frame_id != 0)
+        InputCollection::getInstance().startCollectingForFrame(marker_params.frame_id);
+
     // Without frame ids there's nothing to report, the overlay's timings need them
     if (!inputContext.noFrameId)
     {
@@ -1133,6 +1137,119 @@ bool InputCommon::get_timing_data(TimingData& timingDataOut)
         auto& frameReport = frame_reports[highestValidId]; // grab last one
 
         return processFrameReport(frameReport);
+    }
+
+    return false;
+}
+
+bool InputCommon::get_latency_snapshot(LatencySnapshot& out)
+{
+    out = {};
+
+    static uint64_t lastNvapiPollNs = 0;
+    static LatencySnapshot cachedNvapi {};
+
+    if (activeOutput == LowLatencyMode::LatencyFlex2 || activeOutput == LowLatencyMode::Reflex)
+    {
+        const uint64_t nowNs = Util::GetTimestamp();
+        if (lastNvapiPollNs == 0 || nowNs - lastNvapiPollNs >= 33'000'000ULL)
+        {
+            lastNvapiPollNs = nowNs;
+            cachedNvapi = {};
+
+            NV_LATENCY_RESULT_PARAMS results {};
+            results.version = NV_LATENCY_RESULT_PARAMS_VER;
+
+            if (output_latency(&results))
+            {
+                for (int i = NVAPI_BUFFER_SIZE - 1; i >= 0; --i)
+                {
+                    const auto& r = results.frameReport[i];
+                    if (r.frameID == 0 || r.simStartTime == 0)
+                        continue;
+
+                    const bool hasGpu = r.gpuRenderEndTime > r.simStartTime;
+                    const bool hasPresent = r.presentEndTime > r.simStartTime;
+                    if (!hasGpu && !hasPresent)
+                        continue;
+
+                    cachedNvapi.valid = true;
+                    cachedNvapi.hasRealGpuTiming = hasGpu;
+                    cachedNvapi.frameId = r.frameID;
+
+                    if (hasPresent)
+                        cachedNvapi.simToPresentMs =
+                            static_cast<double>(r.presentEndTime - r.simStartTime) / 1000.0;
+                    else if (r.presentStartTime > r.simStartTime)
+                        cachedNvapi.simToPresentMs =
+                            static_cast<double>(r.presentStartTime - r.simStartTime) / 1000.0;
+
+                    if (r.simEndTime > r.simStartTime)
+                        cachedNvapi.simDurationMs =
+                            static_cast<double>(r.simEndTime - r.simStartTime) / 1000.0;
+
+                    if (hasGpu)
+                    {
+                        cachedNvapi.totalPcLatencyMs =
+                            static_cast<double>(r.gpuRenderEndTime - r.simStartTime) / 1000.0;
+                        if (r.presentEndTime > r.simStartTime && r.gpuRenderEndTime > r.presentEndTime)
+                            cachedNvapi.gpuRenderTailMs =
+                                static_cast<double>(r.gpuRenderEndTime - r.presentEndTime) / 1000.0;
+                        else if (r.gpuRenderEndTime > r.gpuRenderStartTime)
+                            cachedNvapi.gpuRenderTailMs =
+                                static_cast<double>(r.gpuRenderEndTime - r.gpuRenderStartTime) / 1000.0;
+                    }
+                    break;
+                }
+            }
+        }
+
+        if (cachedNvapi.valid)
+        {
+            out = cachedNvapi;
+            return true;
+        }
+    }
+
+    // Fallback: OptiScaler marker ring buffer (ignore synthetic +100us gpuRenderEndTime)
+    uint64_t bestFrameId = 0;
+    const FrameReport* best = nullptr;
+    for (size_t i = 0; i < FRAME_REPORTS_BUFFER_SIZE; ++i)
+    {
+        const auto& r = frame_reports[i];
+        if (r.frameID == 0 || r.simStartTime == 0)
+            continue;
+
+        const bool hasPresent = (r.presentEndTime > r.simStartTime) || (r.presentStartTime > r.simStartTime);
+        if (!hasPresent)
+            continue;
+
+        if (best == nullptr || r.frameID > bestFrameId)
+        {
+            bestFrameId = r.frameID;
+            best = &r;
+        }
+    }
+
+    if (best != nullptr)
+    {
+        const uint64_t presentTs =
+            (best->presentEndTime > best->simStartTime) ? best->presentEndTime : best->presentStartTime;
+        const double simToPresentMs = static_cast<double>(presentTs - best->simStartTime) / 1000.0;
+        if (simToPresentMs > 0.0 && simToPresentMs < 500.0)
+        {
+            out.valid = true;
+            out.hasRealGpuTiming = false;
+            out.frameId = best->frameID;
+            out.simToPresentMs = simToPresentMs;
+            if (best->simEndTime > best->simStartTime)
+            {
+                const double simMs = static_cast<double>(best->simEndTime - best->simStartTime) / 1000.0;
+                if (simMs > 0.0 && simMs < 500.0)
+                    out.simDurationMs = simMs;
+            }
+            return true;
+        }
     }
 
     return false;

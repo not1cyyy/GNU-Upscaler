@@ -73,7 +73,8 @@ struct alignas(16) ReprojectionParams
 
     float OrbitPivotDepth; // distance to the pivot of an orbiting camera in depth units, 0 when there is none
     uint32_t ThirdPersonProtect; // 1 = 3rd-person character silhouette mask + orbit-parallax warp
-    float _Pad1[2];
+    float MaxWarpAngleRad;       // GPU late-latch max warp angle clamp (rad), 0 = unclamped
+    float _Pad1;
 };
 
 // Written by the CPU on every mouse event, read by the latch pass
@@ -300,6 +301,10 @@ class Reproject
     float _upWeightZ = 0.0f;
     double _lastMouseMoveMs = 0.0;
     std::atomic<bool> _calibrating = true;
+    std::atomic<float> _lastWarpDeg { 0.0f };
+    std::atomic<float> _lastCalibrationFit { 0.0f };
+    std::atomic<uint32_t> _lastInputLag { 0 };
+    std::atomic<bool> _lastLateLatchActive { false };
 
     static void RemapToZUp(float v[3], WorldUpAxis axis);
 
@@ -350,6 +355,11 @@ class Reproject
     bool IsCursorPaused() const { return _cursorPaused.load(std::memory_order_relaxed); }
     bool IsCalibrating() const { return _calibrating.load(std::memory_order_relaxed); }
     float ActiveOrbitPivotDepth() const { return _activePivotDepth.load(std::memory_order_relaxed); }
+    float LastWarpDeg() const { return _lastWarpDeg.load(std::memory_order_relaxed); }
+    float CalibrationFit() const { return _lastCalibrationFit.load(std::memory_order_relaxed); }
+    uint32_t InputLagFrames() const { return _lastInputLag.load(std::memory_order_relaxed); }
+    bool IsLateLatchActive() const { return _lastLateLatchActive.load(std::memory_order_relaxed); }
+    bool HasStatsPending() const { return _statsPending; }
 
     virtual ~Reproject() = default;
 };
