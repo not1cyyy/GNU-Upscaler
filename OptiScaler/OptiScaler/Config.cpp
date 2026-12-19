@@ -291,6 +291,11 @@ bool Config::Reload(std::filesystem::path iniPath)
             ReprojectionParallaxAuto.set_from_config(readBool("Reprojection", "ParallaxAuto"));
             ReprojectionParallaxScale.set_from_config(readFloat("Reprojection", "ParallaxScale"));
             ReprojectionThirdPersonDetection.set_from_config(readBool("Reprojection", "ThirdPersonDetection"));
+            ReprojectionThirdPersonProtect.set_from_config(readBool("Reprojection", "ThirdPersonProtect"));
+            ReprojectionNearExclusion.set_from_config(readFloat("Reprojection", "NearExclusion"));
+            ReprojectionFollowCamera.set_from_config(readBool("Reprojection", "FollowCamera"));
+            ReprojectionPauseOnCursor.set_from_config(readBool("Reprojection", "PauseOnCursor"));
+            ReprojectionMaxAngleDeg.set_from_config(readFloat("Reprojection", "MaxAngleDeg"));
         }
 
         // FSR FG Inputs
@@ -1640,6 +1645,16 @@ bool Config::SaveIni()
                      GetFloatValue(Instance()->ReprojectionParallaxScale.value_for_config()).c_str());
         ini.SetValue("Reprojection", "ThirdPersonDetection",
                      GetBoolValue(Instance()->ReprojectionThirdPersonDetection.value_for_config()).c_str());
+        ini.SetValue("Reprojection", "ThirdPersonProtect",
+                     GetBoolValue(Instance()->ReprojectionThirdPersonProtect.value_for_config()).c_str());
+        ini.SetValue("Reprojection", "NearExclusion",
+                     GetFloatValue(Instance()->ReprojectionNearExclusion.value_for_config()).c_str());
+        ini.SetValue("Reprojection", "FollowCamera",
+                     GetBoolValue(Instance()->ReprojectionFollowCamera.value_for_config()).c_str());
+        ini.SetValue("Reprojection", "PauseOnCursor",
+                     GetBoolValue(Instance()->ReprojectionPauseOnCursor.value_for_config()).c_str());
+        ini.SetValue("Reprojection", "MaxAngleDeg",
+                     GetFloatValue(Instance()->ReprojectionMaxAngleDeg.value_for_config()).c_str());
     }
 
     // OptiFG

@@ -6388,6 +6388,16 @@ void MenuCommon::RenderFrameGenerationRuntimeSettings(RenderMenuContext& ctx)
         {
             ImGui::Text("Updated camera rotation by: %.1fms",
                         (float) reprojectionOutput->GetLastTimeSinceSimStartNs() / 1'000'000.f);
+            if (auto* rp = reprojectionOutput->GetReproject(); rp && rp->IsThirdPersonProtected())
+            {
+                ImGui::SameLine();
+                ImGui::TextDisabled("(3rd person: character masked)");
+            }
+        }
+        else if (reprojectionOutput->IsActive() && reprojectionOutput->GetReproject() &&
+                 reprojectionOutput->GetReproject()->IsCursorPaused())
+        {
+            ImGui::TextColored(StatusWarn(), "Paused (cursor visible)");
         }
         else if (reprojectionOutput->IsActive() && reprojectionOutput->GetReproject() &&
                  reprojectionOutput->GetReproject()->IsBypassed())
@@ -6533,6 +6543,38 @@ void MenuCommon::RenderFrameGenerationRuntimeSettings(RenderMenuContext& ctx)
                     "Uses the game's motion vectors and the cache parallax scale.\n"
                     "Vehicle cockpits can count as 3rd person too.\n"
                     "Disable to keep reprojection always active");
+
+        if (bool thirdPersonProtect = config->ReprojectionThirdPersonProtect.value_or_default();
+            ImGui::Checkbox("3rd-Person Character Protection", &thirdPersonProtect))
+        {
+            config->ReprojectionThirdPersonProtect = thirdPersonProtect;
+        }
+        ShowTooltip("Instead of pausing in 3rd person, masks the character using the estimated\n"
+                    "orbit pivot depth so the background still reprojects with lower latency.");
+
+        float nearExclusion = config->ReprojectionNearExclusion.value_or_default();
+        if (ImGui::SliderFloat("1st-Person Near Exclusion (m)", &nearExclusion, 0.0f, 2.5f, "%.2f"))
+            config->ReprojectionNearExclusion = nearExclusion;
+        ShowTooltip("Excludes near foreground objects (hands/weapons) from warping in 1st person.\n0 = off");
+
+        if (bool followCamera = config->ReprojectionFollowCamera.value_or_default();
+            ImGui::Checkbox("Follow Camera (Gamepad)", &followCamera))
+        {
+            config->ReprojectionFollowCamera = followCamera;
+        }
+        ShowTooltip("Extrapolates camera rotation when the mouse is still to smooth gamepad stick turns.");
+
+        if (bool pauseOnCursor = config->ReprojectionPauseOnCursor.value_or_default();
+            ImGui::Checkbox("Pause While Cursor Visible", &pauseOnCursor))
+        {
+            config->ReprojectionPauseOnCursor = pauseOnCursor;
+        }
+        ShowTooltip("Automatically pauses reprojection while a mouse cursor is visible (menus/inventory).");
+
+        float maxAngleDeg = config->ReprojectionMaxAngleDeg.value_or_default();
+        if (ImGui::SliderFloat("Max Warp Angle (deg)", &maxAngleDeg, 2.0f, 25.0f, "%.1f"))
+            config->ReprojectionMaxAngleDeg = maxAngleDeg;
+        ShowTooltip("Clamps maximum single-frame CPU warp angle to prevent edge smearing.");
 
         ImGui::SameLine();
 

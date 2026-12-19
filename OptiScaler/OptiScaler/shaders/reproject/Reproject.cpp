@@ -3,9 +3,40 @@
 
 #include "Reproject.h"
 
+#include <Util.h>
+#include <cmath>
 #include <numbers>
 
 using namespace DirectX;
+
+namespace
+{
+// Exact inverse of LinearViewZ(float d) in reproject_stats.hlsl, clamped to [0, 1]
+float ViewZToNdcDepth(float viewZ, float camNear, float camFar, bool invertedDepth)
+{
+    if (!(viewZ > 0.0f) || !(camNear > 0.0f) || !std::isfinite(viewZ))
+        return invertedDepth ? 1.0f : 0.0f;
+
+    float d = invertedDepth ? 1.0f : 0.0f;
+
+    if (invertedDepth)
+    {
+        if (camFar <= 0.0f)
+            d = camNear / viewZ;
+        else
+            d = (camNear * (camFar / viewZ - 1.0f)) / (camFar - camNear);
+    }
+    else
+    {
+        if (camFar <= 0.0f)
+            d = 1.0f - (camNear / viewZ);
+        else
+            d = (camFar - (camNear * camFar) / viewZ) / (camFar - camNear);
+    }
+
+    return std::clamp(d, 0.0f, 1.0f);
+}
+} // namespace
 
 void Reproject::FilloutStruct(FilloutData data, ReprojectionParams& params)
 {
@@ -101,6 +132,19 @@ void Reproject::FilloutStruct(FilloutData data, ReprojectionParams& params)
         // Pitch delta
         const float camPitchDelta = std::asin(std::clamp(c.z, -1.0f, 1.0f)) - std::asin(std::clamp(p.z, -1.0f, 1.0f));
 
+        // Track smoothed camera angular velocity for gamepad/camera-follow extrapolation
+        if (data.reset || std::abs(camYawDelta) > 0.5f || std::abs(camPitchDelta) > 0.5f)
+        {
+            _camVelYaw = 0.0f;
+            _camVelPitch = 0.0f;
+            _smoothedOrbitPivotDepth = 0.0f;
+        }
+        else if (data.frameId != _calibrationFrameId)
+        {
+            _camVelYaw = std::lerp(_camVelYaw, camYawDelta, 0.35f);
+            _camVelPitch = std::lerp(_camVelPitch, camPitchDelta, 0.35f);
+        }
+
         if (data.frameId != _calibrationFrameId)
         {
             _calibrationFrameId = data.frameId;
@@ -178,8 +222,84 @@ void Reproject::FilloutStruct(FilloutData data, ReprojectionParams& params)
 
     FilloutStats(data, params);
 
-    // Without any mouse delta the latch pass builds an identity rotation, so the frame is passed through as it is
-    _bypass = _thirdPerson && Config::Instance()->ReprojectionThirdPersonDetection.value_or_default();
+    // Smooth valid orbit pivot depth from UpdateOrbitFit so 3rd-person character protection stays steady
+    if (data.reset)
+    {
+        _smoothedOrbitPivotDepth = 0.0f;
+    }
+    else if (_pendingOrbit.orbiting && _pendingOrbitPivotDepth > 0.0f && std::isfinite(_pendingOrbitPivotDepth))
+    {
+        _smoothedOrbitPivotDepth = _smoothedOrbitPivotDepth > 0.0f
+                                       ? std::lerp(_smoothedOrbitPivotDepth, _pendingOrbitPivotDepth, 0.2f)
+                                       : _pendingOrbitPivotDepth;
+    }
+    _activePivotDepth.store(_smoothedOrbitPivotDepth, std::memory_order_relaxed);
+
+    // Some games swap near and far with inverted depth
+    const float camNear = std::min(data.cameraNear, data.cameraFar);
+    const float camFar = std::max(data.cameraNear, data.cameraFar);
+    const bool parallaxValid = std::isfinite(camNear) && camNear > 0.0f;
+    const float parallaxScale = ParallaxScale();
+
+    params.CameraNear = parallaxValid ? camNear : 0.0f;
+    params.CameraFar = (parallaxValid && std::isfinite(camFar) && camFar < 1e30f) ? camFar : 0.0f;
+
+    // Cursor-visible auto-pause (throttled ~30ms so menus/inventory never warp)
+    bool cursorPaused = false;
+    if (Config::Instance()->ReprojectionPauseOnCursor.value_or_default())
+    {
+        const double nowMs = Util::MillisecondsNow();
+        if (nowMs - _lastCursorCheckMs >= 30.0)
+        {
+            _lastCursorCheckMs = nowMs;
+            CURSORINFO ci {};
+            ci.cbSize = sizeof(CURSORINFO);
+            _cursorVisible = (GetCursorInfo(&ci) != 0) && ((ci.flags & CURSOR_SHOWING) != 0);
+        }
+        cursorPaused = _cursorVisible;
+    }
+    else
+    {
+        _cursorVisible = false;
+    }
+    _cursorPaused.store(cursorPaused, std::memory_order_relaxed);
+
+    // 3rd-person handling: prefer masking the character silhouette via orbit pivot depth over pausing
+    bool thirdPersonProtected = false;
+    bool thirdPersonBypass = false;
+
+    if (_thirdPerson)
+    {
+        if (Config::Instance()->ReprojectionThirdPersonProtect.value_or_default() &&
+            _smoothedOrbitPivotDepth > 0.0f && parallaxValid)
+        {
+            const float charDepthZ = _smoothedOrbitPivotDepth * 1.25f;
+            const float charCutoff = ViewZToNdcDepth(charDepthZ, camNear, params.CameraFar, data.invertedDepth);
+            params.DepthCutoff =
+                data.invertedDepth ? std::min(params.DepthCutoff, charCutoff) : std::max(params.DepthCutoff, charCutoff);
+            params.CutoffExpandPx = std::max(params.CutoffExpandPx, 3u);
+            thirdPersonProtected = true;
+        }
+        else if (Config::Instance()->ReprojectionThirdPersonDetection.value_or_default())
+        {
+            thirdPersonBypass = true;
+        }
+    }
+    else
+    {
+        // 1st-person near-depth weapon/hands exclusion
+        const float nearExclusion = Config::Instance()->ReprojectionNearExclusion.value_or_default();
+        if (nearExclusion > 0.0f && parallaxValid)
+        {
+            const float nearZ = (parallaxScale > 0.0f) ? (nearExclusion / parallaxScale) : nearExclusion;
+            const float nearCutoff = ViewZToNdcDepth(nearZ, camNear, params.CameraFar, data.invertedDepth);
+            params.DepthCutoff =
+                data.invertedDepth ? std::min(params.DepthCutoff, nearCutoff) : std::max(params.DepthCutoff, nearCutoff);
+        }
+    }
+
+    _thirdPersonProtected.store(thirdPersonProtected, std::memory_order_relaxed);
+    _bypass = cursorPaused || thirdPersonBypass;
 
     // The camera has the input up to the simulation start _inputLag frames before the frame's own
     XMINT2 mouseDeltaSinceSim = data.mouseDeltaSinceSim;
@@ -193,8 +313,45 @@ void Reproject::FilloutStruct(FilloutData data, ReprojectionParams& params)
         simStartMouse.y -= _simDeltas[lag].y;
     }
 
-    params.LateLatch = (data.lateLatch && !_bypass) ? 1 : 0;
-    params.MouseDelta = _bypass ? XMINT2 { 0, 0 } : mouseDeltaSinceSim;
+    const float maxAngleDeg = std::clamp(Config::Instance()->ReprojectionMaxAngleDeg.value_or_default(), 1.0f, 45.0f);
+    const float maxAngleRad = maxAngleDeg * (std::numbers::pi_v<float> / 180.0f);
+    const bool mouseStill = (mouseDeltaSinceSim.x == 0 && mouseDeltaSinceSim.y == 0 &&
+                             _simDeltas[0].x == 0 && _simDeltas[0].y == 0);
+
+    bool useCameraFollow = false;
+    XMINT2 finalMouseDelta = _bypass ? XMINT2 { 0, 0 } : mouseDeltaSinceSim;
+
+    if (!_bypass && mouseStill && Config::Instance()->ReprojectionFollowCamera.value_or_default() &&
+        pixelAngle > 0.0f)
+    {
+        const float extrapYaw = std::clamp(_camVelYaw * 0.5f, -maxAngleRad, maxAngleRad);
+        const float extrapPitch = std::clamp(_camVelPitch * 0.5f, -maxAngleRad, maxAngleRad);
+
+        if (std::abs(extrapYaw) > 1e-4f || std::abs(extrapPitch) > 1e-4f)
+        {
+            finalMouseDelta.x = static_cast<int32_t>(std::lround(extrapYaw / pixelAngle));
+            finalMouseDelta.y = static_cast<int32_t>(std::lround(extrapPitch / pixelAngle));
+            params.Calibration = { 1.0f, 0.0f, 0.0f, 1.0f };
+            useCameraFollow = true;
+        }
+    }
+
+    params.LateLatch = (data.lateLatch && !_bypass && !useCameraFollow) ? 1 : 0;
+
+    // Clamp CPU-supplied delta to MaxAngleDeg so sudden spikes never smear screen edges
+    if (params.LateLatch == 0 && pixelAngle > 0.0f && (finalMouseDelta.x != 0 || finalMouseDelta.y != 0))
+    {
+        const float maxPx = maxAngleRad / pixelAngle;
+        const float mag = std::hypot(static_cast<float>(finalMouseDelta.x), static_cast<float>(finalMouseDelta.y));
+        if (mag > maxPx && mag > 0.0f)
+        {
+            const float scale = maxPx / mag;
+            finalMouseDelta.x = static_cast<int32_t>(std::lround(finalMouseDelta.x * scale));
+            finalMouseDelta.y = static_cast<int32_t>(std::lround(finalMouseDelta.y * scale));
+        }
+    }
+
+    params.MouseDelta = finalMouseDelta;
     params.SimStartMouse = simStartMouse;
 
     // Direction cache, starts over after a bypass as it would only hold the 3rd person character
@@ -205,14 +362,6 @@ void Reproject::FilloutStruct(FilloutData data, ReprojectionParams& params)
     params.InvCacheSize = 1.0f / params.CacheSize;
     params.CacheDecay = 1.0f / 60.0f; // TODO: configurable
     params.CacheMaxDistance = 60000.0f;
-
-    // Some games swap near and far with inverted depth
-    const float camNear = std::min(data.cameraNear, data.cameraFar);
-    const float camFar = std::max(data.cameraNear, data.cameraFar);
-    const bool parallaxValid = std::isfinite(camNear) && camNear > 0.0f;
-
-    params.CameraNear = parallaxValid ? camNear : 0.0f;
-    params.CameraFar = (parallaxValid && std::isfinite(camFar) && camFar < 1e30f) ? camFar : 0.0f;
 
     _cacheUpdatePending = params.CacheEnabled && !data.fakeFrame && data.frameId != _cacheFrameId;
 
@@ -233,15 +382,20 @@ void Reproject::FilloutStruct(FilloutData data, ReprojectionParams& params)
         bool teleport = _cacheValid && _cacheMoveAverage > 0.0f && moveLength > 500.0f * _cacheMoveAverage;
 
         if (teleport)
+        {
             LOG_DEBUG("Cache reset, camera moved {} with an average of {}", moveLength, _cacheMoveAverage);
+            _smoothedOrbitPivotDepth = 0.0f;
+            _camVelYaw = 0.0f;
+            _camVelPitch = 0.0f;
+        }
         else if (moveLength > 0.0f)
+        {
             _cacheMoveAverage = _cacheMoveAverage > 0.0f ? std::lerp(_cacheMoveAverage, moveLength, 0.1f) : moveLength;
+        }
 
         // Depth gives distances in units of the near plane, which don't always match the camera position units
         // (UE reports near as 0.01 with positions in cm), dividing the delta is the same as scaling every distance
         // Without a usable depth or scale the cache still works, just without moving the old data with the camera
-        const float parallaxScale = ParallaxScale();
-
         if (parallaxValid && parallaxScale > 0.0f)
             params.CameraDelta = { move.x / parallaxScale, move.y / parallaxScale, move.z / parallaxScale, 0.0f };
 

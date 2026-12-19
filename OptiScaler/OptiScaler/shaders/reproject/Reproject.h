@@ -277,6 +277,15 @@ class Reproject
     std::atomic<bool> _hasStats = false;
     bool _bypass = false; // reprojection paused, the frame is passed through
 
+    float _smoothedOrbitPivotDepth = 0.0f;
+    float _camVelYaw = 0.0f;
+    float _camVelPitch = 0.0f;
+    double _lastCursorCheckMs = 0.0;
+    bool _cursorVisible = false;
+    std::atomic<bool> _thirdPersonProtected = false;
+    std::atomic<bool> _cursorPaused = false;
+    std::atomic<float> _activePivotDepth = 0.0f;
+
     // Direction cache, ping-ponged cubemaps
     uint32_t _cacheIndex = 0; // the one with the newest data
     DirectX::XMFLOAT3 _cacheOrigin {};
@@ -318,8 +327,11 @@ class Reproject
     // Motion vectors have been provided and look usable
     bool HasMotionStats() const { return _hasStats; }
 
-    // Reprojection paused by the 3rd person detection, valid after FilloutStruct
+    // Reprojection paused by the 3rd person detection or visible cursor, valid after FilloutStruct
     bool IsBypassed() const { return _bypass; }
+    bool IsThirdPersonProtected() const { return _thirdPersonProtected.load(std::memory_order_relaxed); }
+    bool IsCursorPaused() const { return _cursorPaused.load(std::memory_order_relaxed); }
+    float ActiveOrbitPivotDepth() const { return _activePivotDepth.load(std::memory_order_relaxed); }
 
     virtual ~Reproject() = default;
 };
