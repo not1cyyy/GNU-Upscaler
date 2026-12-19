@@ -124,5 +124,5 @@ class FSRFG_Dx12 : public virtual IFGFeature_Dx12
 
     // Inherited via IFGFeature_Dx12
     bool SetInterpolatedFrameCount(UINT interpolatedFrameCount) override;
-    // bool HasReprojection() override final { return true; };
+    bool HasReprojection() override final { return true; };
 };

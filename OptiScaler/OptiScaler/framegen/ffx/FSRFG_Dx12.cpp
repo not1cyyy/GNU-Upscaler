@@ -670,20 +670,62 @@ ffxReturnCode_t FSRFG_Dx12::PresentCallback(ffxCallbackDescFrameGenerationPresen
         // we dont have mouse data for the "_ftDelta[fIndex] / 2" that happens after this function is called but
         // before the image is presented
         auto timeDiffCurrent = timeDiffPrev + _ftDelta[fIndex] / 2 - timeDeltaFromFake;
-        // auto timeDiffCurrent = timeDiffPrev + _ftDelta[fIndex] / 2;
 
-        double ratio = timeDiffCurrent / timeDiffPrev;
-        mouseDeltaSinceSim *= ratio;
-        // mouseDeltaSinceSim = deltaToPrevFake.first * ratio;
+        if (timeDiffPrev > 0.1)
+        {
+            double ratio = std::clamp(timeDiffCurrent / timeDiffPrev, 0.0, 2.5);
+            mouseDeltaSinceSim *= ratio;
+        }
 
         _deltaSimToFake[fIndex].second = 0;
     }
 
     LOG_DEBUG("post mouseDeltaSinceSim: x:{}, y:{}", mouseDeltaSinceSim.x, mouseDeltaSinceSim.y);
 
+    auto backBufferResource = (ID3D12Resource*) params->currentBackBuffer.resource;
+    auto backBufferState = GetD3D12State((FfxApiResourceState) params->currentBackBuffer.state);
+    auto output = (ID3D12Resource*) params->outputSwapChainBuffer.resource;
+    auto outputState = GetD3D12State((FfxApiResourceState) params->outputSwapChainBuffer.state);
+
+    auto copyFallback = [&]()
+    {
+        if (output == nullptr || backBufferResource == nullptr)
+            return;
+
+        ResourceBarrier(cmdList, backBufferResource, backBufferState, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        ResourceBarrier(cmdList, output, outputState, D3D12_RESOURCE_STATE_COPY_DEST);
+        cmdList->CopyResource(output, backBufferResource);
+        ResourceBarrier(cmdList, output, D3D12_RESOURCE_STATE_COPY_DEST, outputState);
+        ResourceBarrier(cmdList, backBufferResource, D3D12_RESOURCE_STATE_COPY_SOURCE, backBufferState);
+    };
+
     auto hudless = GetResource(FG_ResourceType::HudlessColor, (int) fIndex);
     auto depth = GetResource(FG_ResourceType::Depth, (int) fIndex);
-    if (depth && depth->copy && hudless && hudless->copy)
+    auto velocity = GetResource(FG_ResourceType::Velocity, (int) fIndex);
+
+    ID3D12Resource* hudlessRes = hudless ? hudless->GetResource() : nullptr;
+    ID3D12Resource* depthRes = depth ? depth->GetResource() : nullptr;
+    ID3D12Resource* velocityRes = velocity ? velocity->GetResource() : nullptr;
+    D3D12_RESOURCE_STATES velocityState = velocity ? velocity->state : D3D12_RESOURCE_STATE_COMMON;
+
+    ID3D12Resource* realPresentResource = nullptr;
+    D3D12_RESOURCE_STATES realPresentState = backBufferState;
+    if (_resourceCopy[fIndex].contains(FG_ResourceType::Color) &&
+        _resourceCopy[fIndex][FG_ResourceType::Color] != nullptr)
+    {
+        realPresentResource = _resourceCopy[fIndex][FG_ResourceType::Color];
+        realPresentState = D3D12_RESOURCE_STATE_COPY_DEST;
+    }
+    else
+    {
+        realPresentResource = backBufferResource;
+        realPresentState = backBufferState;
+    }
+
+    bool reprojected = false;
+
+    if (cmdList != nullptr && backBufferResource != nullptr && realPresentResource != nullptr &&
+        depthRes != nullptr && hudlessRes != nullptr)
     {
         if (_reproject.get() == nullptr)
         {
@@ -697,70 +739,74 @@ ffxReturnCode_t FSRFG_Dx12::PresentCallback(ffxCallbackDescFrameGenerationPresen
             ReprojectionParams reprojectionParams {};
 
             FilloutData data {};
-            data.diffThreshold = 0.01f;
+            FilloutReprojectionData(data, (int) fIndex);
 
-            // TODO: change something about this
-            // FSRFG calls PresentCallback quickly back to back
-            // Maybe try creating a difference between fake frame's mouseDeltaSinceSim and real frame's
-            // mouseDeltaSinceSim and using that
             data.mouseDeltaSinceSim = mouseDeltaSinceSim;
             data.mouseDeltaSimToSim = mouseDeltaSimToSim;
-
-            data.screenWidth = (uint32_t) _interpolationWidth[fIndex];
-            data.screenHeight = (uint32_t) _interpolationHeight[fIndex];
-            data.invertedDepth = _constants.flags[FG_Flags::InvertedDepth];
+            data.lateLatch = false; // FSRFG computes per-frame deltas for real vs generated frames
             data.fakeFrame = params->isGeneratedFrame;
 
-            data.cameraVFov = _cameraVFov[fIndex];
-            data.cameraAspectRatio = _cameraAspectRatio[fIndex];
+            if (data.screenWidth == 0 || data.screenHeight == 0)
+            {
+                const auto bbDesc = backBufferResource->GetDesc();
+                data.screenWidth = static_cast<uint32_t>(bbDesc.Width);
+                data.screenHeight = bbDesc.Height;
+            }
+
+            data.depthWidth = static_cast<uint32_t>(depth->width);
+            data.depthHeight = depth->height;
+            if (data.depthWidth == 0 || data.depthHeight == 0)
+            {
+                const auto dDesc = depthRes->GetDesc();
+                data.depthWidth = static_cast<uint32_t>(dDesc.Width);
+                data.depthHeight = dDesc.Height;
+            }
+
+            if (velocityRes != nullptr)
+            {
+                data.hasMotionVectors = true;
+                data.mvWidth = static_cast<uint32_t>(velocity->width);
+                data.mvHeight = velocity->height;
+                if (data.mvWidth == 0 || data.mvHeight == 0)
+                {
+                    const auto mvDesc = velocityRes->GetDesc();
+                    data.mvWidth = static_cast<uint32_t>(mvDesc.Width);
+                    data.mvHeight = mvDesc.Height;
+                }
+            }
 
             if (params->isGeneratedFrame)
             {
                 auto lerpDistance = 0.5f;
+                data.hasPrevCamera = false;
 
                 // Half way between real frames
-                // No cameraPrevForward, reprojection should skip trying to calibrate based on that frame
                 InterpolateCameraBasis(_cameraUp[fIndex], _cameraRight[fIndex], _cameraForward[fIndex],
                                        _cameraUp[previousIndex], _cameraRight[previousIndex],
                                        _cameraForward[previousIndex], lerpDistance, data.cameraUp, data.cameraRight,
                                        data.cameraForward);
-
-                // data.mouseDeltaSinceSim.x -= data.mouseDeltaSimToSim.x / 2;
-                // data.mouseDeltaSinceSim.y -= data.mouseDeltaSimToSim.y / 2;
-            }
-            else
-            {
-                std::memcpy(data.cameraUp, _cameraUp[fIndex], 3 * sizeof(float));
-                std::memcpy(data.cameraRight, _cameraRight[fIndex], 3 * sizeof(float));
-                std::memcpy(data.cameraForward, _cameraForward[fIndex], 3 * sizeof(float));
-                std::memcpy(data.cameraPrevForward, _cameraForward[previousIndex], 3 * sizeof(float));
             }
 
             _reproject->FilloutStruct(data, reprojectionParams);
-            //_reproject->Dispatch(cmdList, reprojectionParams, (ID3D12Resource*) params->currentBackBuffer.resource,
-            //                     GetD3D12State((FfxApiResourceState) params->currentBackBuffer.state), hudless->copy,
-            //                     D3D12_RESOURCE_STATE_COPY_DEST, depth->copy, D3D12_RESOURCE_STATE_COPY_DEST);
 
-            // Can be either a fake or real present
-            auto backBufferState = GetD3D12State((FfxApiResourceState) params->currentBackBuffer.state);
-            auto backBufferResource = (ID3D12Resource*) params->currentBackBuffer.resource;
-
-            // Last real present
-            auto realPresentState = D3D12_RESOURCE_STATE_COPY_DEST;
-            auto realPresentResource = _resourceCopy[fIndex][FG_ResourceType::Color];
-
-            _reproject->Dispatch(cmdList, reprojectionParams, realPresentResource, realPresentState, backBufferResource,
-                                 backBufferState, hudless->copy, hudless->state, depth->copy, depth->state);
-
-            auto output = (ID3D12Resource*) params->outputSwapChainBuffer.resource;
-            auto outputState = GetD3D12State((FfxApiResourceState) params->outputSwapChainBuffer.state);
-            ResourceBarrier(cmdList, output, outputState, D3D12_RESOURCE_STATE_COPY_DEST);
-
-            // GetCurrentBuffer already in D3D12_RESOURCE_STATE_COPY_SOURCE
-            cmdList->CopyResource(output, _reproject->GetCurrentBuffer());
-
-            ResourceBarrier(cmdList, output, D3D12_RESOURCE_STATE_COPY_DEST, outputState);
+            reprojected = _reproject->Dispatch(cmdList, reprojectionParams, realPresentResource, realPresentState,
+                                               backBufferResource, backBufferState, hudlessRes, hudless->state,
+                                               depthRes, depth->state, velocityRes, velocityState);
         }
+    }
+
+    if (reprojected && output != nullptr && _reproject->GetCurrentBuffer() != nullptr)
+    {
+        ResourceBarrier(cmdList, output, outputState, D3D12_RESOURCE_STATE_COPY_DEST);
+
+        // GetCurrentBuffer already in D3D12_RESOURCE_STATE_COPY_SOURCE
+        cmdList->CopyResource(output, _reproject->GetCurrentBuffer());
+
+        ResourceBarrier(cmdList, output, D3D12_RESOURCE_STATE_COPY_DEST, outputState);
+    }
+    else
+    {
+        copyFallback();
     }
 
     return FFX_API_RETURN_OK;

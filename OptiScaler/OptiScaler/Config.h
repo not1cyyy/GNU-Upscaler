@@ -694,7 +694,7 @@ class Config
     CustomOptional<bool> FGDynamicFG { false };         // Shared Dynamic FG (FSR-FG / DLSSG 2X <-> 1X)
     CustomOptional<float> FGDynamicTargetFps { 0.0f }; // 0 = FramerateLimit or just under display refresh
     CustomOptional<float> FGMinBaseFps { 45.0f };      // Shared Base FPS latency floor (<= 0 disables)
-    CustomOptional<bool> FGReprojectionEnabled { false }; // WIP Not saved or loaded
+    CustomOptional<bool> FGReprojectionEnabled { false };
 
     // OptiFG
     // Unset (auto) follows the game's DLSSG state when FG Input is DLSSG, use IsFGEnabled() to read

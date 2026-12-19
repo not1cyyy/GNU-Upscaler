@@ -281,6 +281,7 @@ bool Config::Reload(std::filesystem::path iniPath)
         }
 
         {
+            FGReprojectionEnabled.set_from_config(readBool("Reprojection", "Enabled"));
             ReprojectionFillMode.set_from_config(
                 readString("Reprojection", "FillMode", true).transform(CodeToEnum<ReprojectionFill>));
 
@@ -1630,6 +1631,8 @@ bool Config::SaveIni()
         std::string fillMode =
             ReprojectionFillMode.value_for_config().transform(EnumToCode<ReprojectionFill>).value_or("auto");
 
+        ini.SetValue("Reprojection", "Enabled",
+                     GetBoolValue(Instance()->FGReprojectionEnabled.value_for_config()).c_str());
         ini.SetValue("Reprojection", "FillMode", fillMode.c_str());
         ini.SetValue("Reprojection", "DepthCutoff",
                      GetFloatValue(Instance()->ReprojectionDepthCutoff.value_for_config()).c_str());

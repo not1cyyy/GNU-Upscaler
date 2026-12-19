@@ -8,6 +8,7 @@
 #include <misc/DeferredRelease.h>
 #include <misc/FrameLimit.h>
 #include <resource_tracking/ResTrack_dx12.h>
+#include <shaders/reproject/mouseInputs/InputCollection.h>
 
 #include <magic_enum.hpp>
 
@@ -1201,6 +1202,7 @@ void XeFG_Dx12::EvaluateState(ID3D12Device* device, FG_Constants& fgConstants)
         Disable();
         ReleaseResourceCopies();
         _depthInvert.reset();
+        _reproject.reset();
 
         // Nothing runs the Dynamic MFG cap while FG is off, a stale one would hold the limiters at the
         // last target (just under the refresh rate) for the whole disabled period
@@ -1262,6 +1264,7 @@ void XeFG_Dx12::ReleaseObjects()
     _mvFlip.reset();
     _depthFlip.reset();
     _depthInvert.reset();
+    _reproject.reset();
 
     ReleaseResourceCopies();
 }
@@ -1548,6 +1551,79 @@ bool XeFG_Dx12::Present()
     }
 
     bool result = false;
+
+    _reprojectionActive = false;
+
+    if (Config::Instance()->FGReprojectionEnabled.value_or_default() && IsActive() && !IsPaused() && fIndex >= 0 &&
+        fIndex < BUFFER_COUNT)
+    {
+        auto mouseDeltaSinceSim = InputCollection::getInstance().readDeltaSinceSim(_frameCount);
+        _timeSinceSimStart = Util::GetTimestamp() - mouseDeltaSinceSim.startTimestampNs;
+
+        auto hudless = GetResource(FG_ResourceType::HudlessColor, fIndex);
+        auto depth = GetResource(FG_ResourceType::Depth, fIndex);
+        auto velocity = GetResource(FG_ResourceType::Velocity, fIndex);
+
+        if (hudless && (hudless->validity != FG_ResourceValidity::ValidNow || hudless->copy != nullptr) && depth &&
+            (depth->validity != FG_ResourceValidity::ValidNow || depth->copy != nullptr))
+        {
+            if (_reproject.get() == nullptr)
+                _reproject = std::make_unique<Reproject_Dx12>("Reproject", _device);
+
+            if (_reproject && _reproject->IsInit())
+            {
+                auto commandList = GetSCCommandList(fIndex);
+                if (commandList != nullptr)
+                {
+                    ReprojectionParams reprojectionParams {};
+
+                    FilloutData data {};
+                    FilloutReprojectionData(data, fIndex);
+
+                    if (data.screenWidth == 0 || data.screenHeight == 0)
+                    {
+                        const auto& scDesc = State::Instance().currentSwapchainDesc;
+                        data.screenWidth = scDesc.BufferDesc.Width;
+                        data.screenHeight = scDesc.BufferDesc.Height;
+                    }
+
+                    ID3D12Resource* depthRes = depth->GetResource();
+                    data.depthWidth = static_cast<uint32_t>(depth->width);
+                    data.depthHeight = depth->height;
+                    if (depthRes != nullptr && (data.depthWidth == 0 || data.depthHeight == 0))
+                    {
+                        const auto dDesc = depthRes->GetDesc();
+                        data.depthWidth = static_cast<uint32_t>(dDesc.Width);
+                        data.depthHeight = dDesc.Height;
+                    }
+
+                    ID3D12Resource* velocityRes = nullptr;
+                    D3D12_RESOURCE_STATES velocityState = D3D12_RESOURCE_STATE_COMMON;
+                    if (velocity && (velocity->validity != FG_ResourceValidity::ValidNow || velocity->copy != nullptr))
+                    {
+                        velocityRes = velocity->GetResource();
+                        velocityState = velocity->state;
+                        data.hasMotionVectors = velocityRes != nullptr;
+                        data.mvWidth = static_cast<uint32_t>(velocity->width);
+                        data.mvHeight = velocity->height;
+                        if (velocityRes != nullptr && (data.mvWidth == 0 || data.mvHeight == 0))
+                        {
+                            const auto mvDesc = velocityRes->GetDesc();
+                            data.mvWidth = static_cast<uint32_t>(mvDesc.Width);
+                            data.mvHeight = mvDesc.Height;
+                        }
+                    }
+
+                    _reproject->FilloutStruct(data, reprojectionParams);
+                    _reproject->Dispatch((IDXGISwapChain3*) _swapChain, commandList, reprojectionParams,
+                                         hudless->GetResource(), hudless->state, depthRes, depth->state, velocityRes,
+                                         velocityState);
+
+                    _reprojectionActive = !_reproject->IsBypassed();
+                }
+            }
+        }
+    }
 
     // if (IsActive() && !IsPaused())
     if (fIndex >= 0 && fIndex < BUFFER_COUNT)
