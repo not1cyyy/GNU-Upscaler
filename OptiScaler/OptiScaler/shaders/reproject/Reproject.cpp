@@ -339,18 +339,16 @@ void Reproject::FilloutStruct(FilloutData data, ReprojectionParams& params)
     bool thirdPersonProtected = false;
     bool thirdPersonBypass = false;
 
+    params.ThirdPersonProtect = 0;
+
     if (_thirdPerson)
     {
         if (Config::Instance()->ReprojectionThirdPersonProtect.value_or_default() && parallaxScale > 0.0f &&
             _smoothedOrbitPivotDepth > 0.0f && parallaxValid)
         {
-            const float charDepthZ = _smoothedOrbitPivotDepth * 1.25f;
-            float charCutoff = ViewZToNdcDepth(charDepthZ, camNear, params.CameraFar, data.invertedDepth);
-            charCutoff = data.invertedDepth ? std::clamp(charCutoff, 0.02f, 0.999f)
-                                            : std::clamp(charCutoff, 0.001f, 0.98f);
-            params.DepthCutoff =
-                data.invertedDepth ? std::min(params.DepthCutoff, charCutoff) : std::max(params.DepthCutoff, charCutoff);
-            params.CutoffExpandPx = std::max(params.CutoffExpandPx, 3u);
+            params.ThirdPersonProtect = 1;
+            params.OrbitPivotDepth = _smoothedOrbitPivotDepth;
+            params.CutoffExpandPx = std::max(params.CutoffExpandPx, 2u);
             thirdPersonProtected = true;
         }
         else if (Config::Instance()->ReprojectionThirdPersonDetection.value_or_default())

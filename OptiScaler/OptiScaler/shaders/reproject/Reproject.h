@@ -72,7 +72,8 @@ struct alignas(16) ReprojectionParams
     uint32_t MvHeight;
 
     float OrbitPivotDepth; // distance to the pivot of an orbiting camera in depth units, 0 when there is none
-    float _Pad1[3];
+    uint32_t ThirdPersonProtect; // 1 = 3rd-person character silhouette mask + orbit-parallax warp
+    float _Pad1[2];
 };
 
 // Written by the CPU on every mouse event, read by the latch pass

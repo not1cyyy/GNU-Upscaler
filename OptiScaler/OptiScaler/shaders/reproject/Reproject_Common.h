@@ -66,7 +66,8 @@ cbuffer Params : register(b0)
     uint MvHeight;
 
     float OrbitPivotDepth; // distance to the pivot of an orbiting camera in depth units, 0 when there is none
-    float3 _Pad1;
+    uint ThirdPersonProtect;
+    float2 _Pad1;
 };
 
 Texture2D<float3> Hudless : register(t0);
@@ -159,6 +160,20 @@ float3 SourceBilinear(float2 uv)
         color = Hudless.SampleLevel(BilinearClampSampler, uv, 0.0f);
 
     return color;
+}
+
+// Linear view-space depth at uv (units of CameraNear)
+float LinearViewZAt(float2 uv)
+{
+    int2 depthMax = int2(int(DepthWidth) - 1, int(DepthHeight) - 1);
+    int2 depthPx = clamp(int2(saturate(uv) * float2(DepthWidth, DepthHeight)), int2(0, 0), depthMax);
+    float d = Depth.Load(int3(depthPx, 0));
+    float nd = InvertedDepth != 0 ? (1.0f - d) : d;
+    float nearToFar = CameraFar > 0.0f ? (CameraNear / CameraFar) : 0.0f;
+    float denom = 1.0f - nd * (1.0f - nearToFar);
+    if (denom < 1e-6f)
+        return 1e6f;
+    return CameraNear / denom;
 }
 
 // Camera ray (un-normalized) through a screen uv
@@ -312,8 +327,15 @@ void CSMain(uint3 dispatchThreadID : SV_DispatchThreadID)
         hudless = FakePresent.Load(int3(pixelCoord, 0));
 
     // src is the reprojected position of the pixel that we want
-    float3 sourceRay = RayFromUV(uv);
-    sourceRay = sourceRay.x * Latched[0].xyz + sourceRay.y * Latched[1].xyz + sourceRay.z * Latched[2].xyz;
+    float3 ray0 = RayFromUV(uv);
+    float3 m2 = Latched[2].xyz;
+    float3 sourceRay = ray0.x * Latched[0].xyz + ray0.y * Latched[1].xyz + ray0.z * m2;
+    if (ThirdPersonProtect != 0 && OrbitPivotDepth > 0.0f && CameraNear > 0.0f)
+    {
+        float sceneZ = LinearViewZAt(uv);
+        float orbitRatio = saturate(OrbitPivotDepth / max(sceneZ, CameraNear));
+        sourceRay += orbitRatio * (float3(0.0f, 0.0f, 1.0f) - m2);
+    }
 
     float2 src;
     bool valid = ProjectRay(sourceRay, src);
@@ -394,10 +416,14 @@ void CSMain(uint3 dispatchThreadID : SV_DispatchThreadID)
         }
         else
         {
-            // Landed on the hands, what's behind them was never rendered
+            // Landed on the hands/character, what's behind them was never rendered
             float3 fill = green;
-            if (EdgeMode != 0 && (modeWithBackground || !StepPastCutout(src, uv, fill)))
-                fill = hudless;
+            if (EdgeMode != 0)
+            {
+                bool tryStep = !modeWithBackground || ThirdPersonProtect != 0;
+                if (!tryStep || !StepPastCutout(src, uv, fill))
+                    fill = hudless;
+            }
 
             reprojectedGame = lerp(fill, cacheColor, cacheWeight);
         }
@@ -446,12 +472,47 @@ cbuffer Params : register(b0)
     float InvTanHalfFovX;
     float InvTanHalfFovY;
     
-    float4 ReprojectionMatrixRow0;
-    float4 ReprojectionMatrixRow1;
-    float4 ReprojectionMatrixRow2;
+    float4 CameraRight;
+    float4 CameraUp;
+    float4 CameraForward;
+    float4 Calibration; // yawFromX, yawFromY, pitchFromX, pitchFromY
+
+    float PixelAngle;
+    float YawSign;
+    float PitchSign;
+    uint LateLatch;
+
+    int2 MouseDelta;
+    int2 SimStartMouse;
+
+    float4 CameraDelta;
+
+    float CameraNear;
+    float CameraFar; // 0 = infinite
+    uint CacheSize;
+    float InvCacheSize;
+
+    uint CacheEnabled;
+    uint CacheReset;
+    float CacheDecay;
+    float CacheMaxDistance;
+
+    float4 PrevViewX;
+    float4 PrevViewY;
+    float4 PrevViewZ;
+    float4 PrevViewMove;
+
+    float2 MvToUv;
+    uint MvWidth;
+    uint MvHeight;
+
+    float OrbitPivotDepth;
+    uint ThirdPersonProtect;
+    float2 _Pad1;
 };
 
 Texture2D<float> Depth : register(t2);
+Texture2D<float2> Velocity : register(t10);
 
 #ifdef VK_MODE
 [[vk::image_format("r8")]]
@@ -462,8 +523,99 @@ RWTexture2D<float> DepthMaskTempOut : register(u1);
 #endif
 RWTexture2D<float> DepthMaskOut : register(u2);
 
+float LinearViewZDepth(float d)
+{
+    float nd = InvertedDepth != 0 ? (1.0f - d) : d;
+    float nearToFar = CameraFar > 0.0f ? (CameraNear / CameraFar) : 0.0f;
+    float denom = 1.0f - nd * (1.0f - nearToFar);
+    if (denom < 1e-6f)
+        return 1e6f;
+    return CameraNear / denom;
+}
+
+float DistanceAt(int2 p)
+{
+    int2 clamped = clamp(p, int2(0, 0), int2(int(DepthWidth) - 1, int(DepthHeight) - 1));
+    return LinearViewZDepth(Depth.Load(int3(clamped, 0)));
+}
+
+float2 SampleVelocityUv(float2 uv)
+{
+    int2 mvMax = int2(int(MvWidth) - 1, int(MvHeight) - 1);
+    int2 mvCoord = clamp(int2(saturate(uv) * float2(MvWidth, MvHeight)), int2(0, 0), mvMax);
+    return Velocity.Load(int3(mvCoord, 0)) * MvToUv;
+}
+
+bool IsThirdPersonCharacter(int2 p)
+{
+    float2 depthSize = float2(DepthWidth, DepthHeight);
+    float2 offset = (float2(p) + 0.5f - depthSize * 0.5f) / float(DepthHeight);
+    if (abs(offset.x) > 0.67f || offset.y < -0.42f)
+        return false;
+
+    float z = DistanceAt(p);
+    float maxFar = CameraFar > 0.0f ? CameraFar * 0.99f : 1e5f;
+    if (z < OrbitPivotDepth * 0.25f || z > OrbitPivotDepth * 1.40f || z >= maxFar)
+        return false;
+
+    float2 uv = (float2(p) + 0.5f) / depthSize;
+
+    // Horizontal foreground silhouette probe at multiple spans (narrow limb + broad torso)
+    int dx = max(1, int(DepthHeight * 0.08f));
+    float left = max(DistanceAt(p - int2(dx, 0)), DistanceAt(p - int2(3 * dx, 0)));
+    float right = max(DistanceAt(p + int2(dx, 0)), DistanceAt(p + int2(3 * dx, 0)));
+    left = max(left, DistanceAt(p - int2(6 * dx, 0)));
+    right = max(right, DistanceAt(p + int2(6 * dx, 0)));
+
+    if (uv.x > 0.085f && uv.x < 0.915f)
+    {
+        left = max(left, DistanceAt(int2(int(DepthWidth * 0.085f), p.y)));
+        right = max(right, DistanceAt(int2(int(DepthWidth * 0.915f), p.y)));
+    }
+
+    bool silhouette = min(left, right) > z * 1.09f;
+
+    // Motion-vector consistency refinement when previous camera basis is valid
+    if (MvWidth > 0 && MvHeight > 0 && dot(PrevViewZ.xyz, PrevViewZ.xyz) > 0.5f)
+    {
+        float2 ndc = uv * float2(2.0f, -2.0f) + float2(-1.0f, 1.0f);
+        float3 ray = float3(ndc * float2(TanHalfFovX, TanHalfFovY), 1.0f);
+        float3 prevRay = float3(dot(ray, PrevViewX.xyz), dot(ray, PrevViewY.xyz), dot(ray, PrevViewZ.xyz));
+        if (PrevViewMove.w > 0.0f)
+            prevRay = prevRay * z + PrevViewMove.xyz * PrevViewMove.w;
+
+        float2 sampleUv = SampleVelocityUv(uv);
+        if (prevRay.z > 1e-5f && all(abs(sampleUv) <= 1.0f))
+        {
+            float2 prevNdc = (prevRay.xy / prevRay.z) * float2(InvTanHalfFovX, InvTanHalfFovY);
+            float2 expectedUv = prevNdc * float2(0.5f, -0.5f) + 0.5f;
+            float2 expectedPx = (expectedUv - uv) * depthSize;
+            float2 actualPx = sampleUv * depthSize;
+            float speed = length(expectedPx);
+            float residual = length(actualPx - expectedPx);
+            float noise = max(2.5f, float(DepthHeight) * 0.0025f);
+
+            if (speed > noise && residual < max(noise * 0.6f, speed * 0.12f))
+            {
+                silhouette = false;
+            }
+            else if (!silhouette && residual > max(noise, speed * 0.24f))
+            {
+                float2 probeUv = float2(float(3 * dx) / depthSize.x, 0.0f);
+                float2 a = SampleVelocityUv(uv - probeUv);
+                float2 b = SampleVelocityUv(uv + probeUv);
+                bool neighbours = (all(abs(a) <= 1.0f) && length((a - sampleUv) * depthSize) > noise) ||
+                                  (all(abs(b) <= 1.0f) && length((b - sampleUv) * depthSize) > noise);
+                silhouette = neighbours && (length(actualPx) < speed * 0.8f || max(left, right) > z * 1.05f);
+            }
+        }
+    }
+
+    return silhouette;
+}
+
 // Depth mask prepass, horizontal part
-// Thresholds depth and expands the cutout by CutoffExpandPx along X
+// Thresholds depth (or detects 3rd-person character silhouette) and expands the cutout by CutoffExpandPx along X
 // With CutoffExpandPx == 0 the vertical pass is skipped and the result goes straight to the final mask
 [numthreads(16, 16, 1)]
 void CSMain(uint3 dispatchThreadID : SV_DispatchThreadID)
@@ -475,20 +627,37 @@ void CSMain(uint3 dispatchThreadID : SV_DispatchThreadID)
 
     int radius = int(CutoffExpandPx);
     int maxX = int(DepthWidth) - 1;
+    bool isCutout = false;
 
-    // Cutout if any depth in the window crosses the cutoff, so only min/max is needed
-    float minDepth = 1.0f;
-    float maxDepth = 0.0f;
-
-    for (int x = -radius; x <= radius; ++x)
+    if (ThirdPersonProtect != 0 && OrbitPivotDepth > 0.0f && CameraNear > 0.0f)
     {
-        int sampleX = clamp(pixelCoord.x + x, 0, maxX);
-        float d = Depth.Load(int3(sampleX, pixelCoord.y, 0));
-        minDepth = min(minDepth, d);
-        maxDepth = max(maxDepth, d);
+        for (int x = -radius; x <= radius; ++x)
+        {
+            int sampleX = clamp(pixelCoord.x + x, 0, maxX);
+            if (IsThirdPersonCharacter(int2(sampleX, pixelCoord.y)))
+            {
+                isCutout = true;
+                break;
+            }
+        }
+    }
+    else
+    {
+        // Cutout if any depth in the window crosses the cutoff, so only min/max is needed
+        float minDepth = 1.0f;
+        float maxDepth = 0.0f;
+
+        for (int x = -radius; x <= radius; ++x)
+        {
+            int sampleX = clamp(pixelCoord.x + x, 0, maxX);
+            float d = Depth.Load(int3(sampleX, pixelCoord.y, 0));
+            minDepth = min(minDepth, d);
+            maxDepth = max(maxDepth, d);
+        }
+
+        isCutout = InvertedDepth ? (maxDepth > DepthCutoff) : (minDepth < DepthCutoff);
     }
 
-    bool isCutout = InvertedDepth ? (maxDepth > DepthCutoff) : (minDepth < DepthCutoff);
     float mask = isCutout ? 1.0f : 0.0f;
 
     if (radius == 0)
@@ -715,7 +884,8 @@ cbuffer Params : register(b0)
     uint MvHeight;
 
     float OrbitPivotDepth; // distance to the pivot of an orbiting camera in depth units, 0 when there is none
-    float3 _Pad1;
+    uint ThirdPersonProtect;
+    float2 _Pad1;
 };
 
 Texture2D<float3> Hudless : register(t0);
@@ -954,7 +1124,8 @@ cbuffer Params : register(b0)
     uint MvHeight;
 
     float OrbitPivotDepth; // distance to the pivot of an orbiting camera in depth units, 0 when there is none
-    float3 _Pad1;
+    uint ThirdPersonProtect;
+    float2 _Pad1;
 };
 
 Texture2D<float> Depth : register(t2);

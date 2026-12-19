@@ -61,7 +61,8 @@ cbuffer Params : register(b0)
     uint MvHeight;
 
     float OrbitPivotDepth; // distance to the pivot of an orbiting camera in depth units, 0 when there is none
-    float3 _Pad1;
+    uint ThirdPersonProtect;
+    float2 _Pad1;
 };
 
 Texture2D<float3> Hudless : register(t0);
@@ -154,6 +155,20 @@ float3 SourceBilinear(float2 uv)
         color = Hudless.SampleLevel(BilinearClampSampler, uv, 0.0f);
 
     return color;
+}
+
+// Linear view-space depth at uv (units of CameraNear)
+float LinearViewZAt(float2 uv)
+{
+    int2 depthMax = int2(int(DepthWidth) - 1, int(DepthHeight) - 1);
+    int2 depthPx = clamp(int2(saturate(uv) * float2(DepthWidth, DepthHeight)), int2(0, 0), depthMax);
+    float d = Depth.Load(int3(depthPx, 0));
+    float nd = InvertedDepth != 0 ? (1.0f - d) : d;
+    float nearToFar = CameraFar > 0.0f ? (CameraNear / CameraFar) : 0.0f;
+    float denom = 1.0f - nd * (1.0f - nearToFar);
+    if (denom < 1e-6f)
+        return 1e6f;
+    return CameraNear / denom;
 }
 
 // Camera ray (un-normalized) through a screen uv
@@ -307,8 +322,15 @@ void CSMain(uint3 dispatchThreadID : SV_DispatchThreadID)
         hudless = FakePresent.Load(int3(pixelCoord, 0));
 
     // src is the reprojected position of the pixel that we want
-    float3 sourceRay = RayFromUV(uv);
-    sourceRay = sourceRay.x * Latched[0].xyz + sourceRay.y * Latched[1].xyz + sourceRay.z * Latched[2].xyz;
+    float3 ray0 = RayFromUV(uv);
+    float3 m2 = Latched[2].xyz;
+    float3 sourceRay = ray0.x * Latched[0].xyz + ray0.y * Latched[1].xyz + ray0.z * m2;
+    if (ThirdPersonProtect != 0 && OrbitPivotDepth > 0.0f && CameraNear > 0.0f)
+    {
+        float sceneZ = LinearViewZAt(uv);
+        float orbitRatio = saturate(OrbitPivotDepth / max(sceneZ, CameraNear));
+        sourceRay += orbitRatio * (float3(0.0f, 0.0f, 1.0f) - m2);
+    }
 
     float2 src;
     bool valid = ProjectRay(sourceRay, src);
@@ -389,10 +411,14 @@ void CSMain(uint3 dispatchThreadID : SV_DispatchThreadID)
         }
         else
         {
-            // Landed on the hands, what's behind them was never rendered
+            // Landed on the hands/character, what's behind them was never rendered
             float3 fill = green;
-            if (EdgeMode != 0 && (modeWithBackground || !StepPastCutout(src, uv, fill)))
-                fill = hudless;
+            if (EdgeMode != 0)
+            {
+                bool tryStep = !modeWithBackground || ThirdPersonProtect != 0;
+                if (!tryStep || !StepPastCutout(src, uv, fill))
+                    fill = hudless;
+            }
 
             reprojectedGame = lerp(fill, cacheColor, cacheWeight);
         }

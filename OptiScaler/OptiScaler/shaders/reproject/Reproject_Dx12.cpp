@@ -294,17 +294,26 @@ Reproject_Dx12::Reproject_Dx12(std::string InName, ID3D12Device* InDevice) : Sha
         }
     }
 
-    if (!CreateComputePipeline(InDevice, &_pipelineState, reproject_cso, sizeof(reproject_cso), shaderCode.c_str()))
     {
-        LOG_ERROR("[{0}] Failed to create compute pipeline", _name);
-        return;
+        ComPtr<ID3DBlob> blob;
+        blob.Attach(CompileShader(shaderCode.c_str(), "CSMain", "cs_5_0"));
+        if (!CreateComputeShader(InDevice, _rootSignature, &_pipelineState, blob.Get(),
+                                 CD3DX12_SHADER_BYTECODE(reproject_cso, sizeof(reproject_cso))))
+        {
+            LOG_ERROR("[{0}] Failed to create compute pipeline", _name);
+            return;
+        }
     }
 
-    if (!CreateComputePipeline(InDevice, &_maskPipelineH, reproject_mask_h_cso, sizeof(reproject_mask_h_cso),
-                               maskHShaderCode.c_str()))
     {
-        LOG_ERROR("[{0}] Failed to create mask H compute pipeline", _name);
-        return;
+        ComPtr<ID3DBlob> blob;
+        blob.Attach(CompileShader(maskHShaderCode.c_str(), "CSMain", "cs_5_0"));
+        if (!CreateComputeShader(InDevice, _rootSignature, &_maskPipelineH, blob.Get(),
+                                 CD3DX12_SHADER_BYTECODE(reproject_mask_h_cso, sizeof(reproject_mask_h_cso))))
+        {
+            LOG_ERROR("[{0}] Failed to create mask H compute pipeline", _name);
+            return;
+        }
     }
 
     if (!CreateComputePipeline(InDevice, &_maskPipelineV, reproject_mask_v_cso, sizeof(reproject_mask_v_cso),
@@ -453,6 +462,7 @@ bool Reproject_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ReprojectionPa
     if (!Config::Instance()->ReprojectionDirectionCache.value_or_default() && _cacheColor[0] != nullptr)
         ReleaseCacheResources();
     auto plan = PlanDispatch(params, cacheReady, velocity != nullptr);
+    const bool bindVelocity = plan.statsUpdate || (params.ThirdPersonProtect != 0 && velocity != nullptr);
 
     ResourceBarrier(cmdList, currentBuffer, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
     ResourceBarrier(cmdList, realPresent, realPresentState, D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -466,7 +476,7 @@ bool Reproject_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ReprojectionPa
                     D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     ResourceBarrier(cmdList, hudless, hudlessState, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     ResourceBarrier(cmdList, depth, depthState, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    if (plan.statsUpdate)
+    if (bindVelocity)
         ResourceBarrier(cmdList, velocity, velocityState, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     ResourceBarrier(cmdList, currentBuffer, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 
@@ -489,7 +499,7 @@ bool Reproject_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ReprojectionPa
     CreateUnorderedAccessView(_device, _depthMaskTemp, currentHeap.GetUavCPU(1), 0);
     CreateUnorderedAccessView(_device, _depthMask, currentHeap.GetUavCPU(2), 0);
 
-    if (plan.statsUpdate)
+    if (bindVelocity)
     {
         CreateShaderResourceView(_device, velocity, currentHeap.GetSrvCPU(10));
     }
@@ -638,7 +648,7 @@ bool Reproject_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ReprojectionPa
     ResourceBarrier(cmdList, realPresent, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, realPresentState);
     ResourceBarrier(cmdList, hudless, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, hudlessState);
     ResourceBarrier(cmdList, depth, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, depthState);
-    if (plan.statsUpdate)
+    if (bindVelocity)
         ResourceBarrier(cmdList, velocity, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, velocityState);
     ResourceBarrier(cmdList, currentBuffer, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
     ResourceBarrier(cmdList, _depthMask, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
