@@ -1746,10 +1746,9 @@ bool XeFG_Dx12::Present()
     _fgFramePresentId++;
 
     const bool paceOnSwapchain = Config::Instance()->FGXeFGPaceOnSwapchain.value_or(true);
+    const int cfgWaitMs = std::clamp(Config::Instance()->FGXeFGMaxWaitMs.value_or_default(), 0, 100);
     const DWORD waitMs =
-        FrameLimit::isSubframePacingActive()
-            ? 0
-            : static_cast<DWORD>(std::clamp(Config::Instance()->FGXeFGMaxWaitMs.value_or_default(), 0, 100));
+        static_cast<DWORD>(FrameLimit::isSubframePacingActive() ? std::min(cfgWaitMs, 4) : cfgWaitMs);
 
     // Dispatch XeFG interpolation to the GPU before draining waitable swapchain backpressure
     const bool dispatched = Dispatch();

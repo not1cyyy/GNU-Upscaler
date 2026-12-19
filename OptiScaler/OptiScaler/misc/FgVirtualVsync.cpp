@@ -28,9 +28,9 @@ namespace
 {
 constexpr size_t kBatchRingSize = 16;
 constexpr size_t kBatchRingMask = kBatchRingSize - 1;
-constexpr int64_t kMinBusywaitFloorNs = 60'000;
-constexpr int64_t kMaxBusywaitFloorNs = 220'000;
-constexpr int64_t kKernelSleepMinSliceNs = 250'000;
+constexpr int64_t kMinBusywaitFloorNs = 35'000;
+constexpr int64_t kMaxBusywaitFloorNs = 100'000;
+constexpr int64_t kKernelSleepMinSliceNs = 120'000;
 constexpr uint64_t kStaleBatchGapNs = 500'000'000ULL;
 constexpr uint64_t kScanoutFreshWindowNs = 1'000'000'000ULL;
 
@@ -69,11 +69,12 @@ std::atomic<bool> g_gameHasActiveBatch { false };
 alignas(64) std::atomic<uint64_t> g_presenterBatchSeq { 0 };
 std::atomic<bool> g_presenterSleeping { false };
 std::atomic<bool> g_vulkanOutputOwned { false };
-std::atomic<int64_t> g_staggerOvershootEmaNs { 150'000 };
+std::atomic<int64_t> g_staggerOvershootEmaNs { 80'000 };
 
 // Control & state visibility cache line
 alignas(64) std::atomic<bool> g_fgSubframeActive { false };
 std::atomic<bool> g_hwScheduledActive { false };
+std::atomic<bool> g_cappedPacingActive { false };
 std::atomic<bool> g_shuttingDown { false };
 std::atomic<uint32_t> g_liveMultiplier { 0 };
 
@@ -82,11 +83,25 @@ std::mutex g_gameMutex;
 struct GameEstimatorState
 {
     uint64_t lastGamePresentNs = 0;
-    double baseFrameIntervalEmaNs = 0.0;
-    uint32_t baseFrameSamples = 0;
-    uint32_t outlierSpikeStreak = 0;
+    std::array<uint64_t, 16> recentBaseNs {};
+    size_t recentHead = 0;
+    size_t recentCount = 0;
     float lastCapFps = 0.0f;
 } g_game;
+
+uint64_t ComputeFastBaseIntervalNs(const GameEstimatorState& g)
+{
+    if (g.recentCount < 4)
+        return 0ULL;
+
+    uint64_t sorted[16] {};
+    for (size_t i = 0; i < g.recentCount; ++i)
+        sorted[i] = g.recentBaseNs[i];
+
+    std::sort(sorted, sorted + g.recentCount);
+    // 35th percentile tracks true unstalled render cadence without ratcheting upward on stalls
+    return sorted[((g.recentCount - 1) * 35) / 100];
+}
 
 // Leaf lock: presenter thread consumer/PI state (never acquires FrameLimit or telemetry locks)
 std::mutex g_presenterMutex;
@@ -109,6 +124,7 @@ struct PresenterState
     bool lastFromVulkan = false;
     bool lastBatchHadHwScheduled = false;
     bool curBatchUsedHwSchedule = false;
+    bool currentBatchCapped = false;
 } g_pres;
 
 // Leaf lock: honest telemetry rings (never acquires any other lock)
@@ -148,7 +164,7 @@ void UpdateStaggerOvershootEma(int64_t requestedSleepNs, int64_t actualSleepNs)
     int64_t cur = g_staggerOvershootEmaNs.load(std::memory_order_relaxed);
     const int64_t next = std::clamp<int64_t>(
         (sampleOvershoot > cur) ? ((cur * 3 + sampleOvershoot) / 4) : ((cur * 19 + sampleOvershoot) / 20),
-        25'000, 750'000);
+        20'000, 350'000);
     g_staggerOvershootEmaNs.store(next, std::memory_order_relaxed);
 }
 
@@ -238,9 +254,11 @@ void ResetPresenterPacingLocked(bool clearTelemetry)
     g_pres.lastCapFps = 0.0f;
     g_pres.lastBatchHadHwScheduled = false;
     g_pres.curBatchUsedHwSchedule = false;
+    g_pres.currentBatchCapped = false;
 
     g_liveMultiplier.store(0, std::memory_order_relaxed);
     g_hwScheduledActive.store(false, std::memory_order_release);
+    g_cappedPacingActive.store(false, std::memory_order_release);
 
     if (g_fgSubframeActive.exchange(false, std::memory_order_release))
     {
@@ -280,13 +298,13 @@ void EvaluateGameEligibility(bool& outEligible, uint32_t& outMult)
         return;
     }
 
-    // Mode 2 (2x+): avoid double-pacing backends that already pace 2x output natively
+    // Mode 2 (2x+): safe for FSR-FG too because zero double-pacing & <=0 phaseCorr never add sleep when backend paced >= stepNs
     if (fgOut == FGOutput::XeFG)
         outEligible = (outMult >= 2u);
     else if (fgOut == FGOutput::DLSSG)
         outEligible = state.isRunningOnLinux ? (outMult >= 2u) : (outMult >= 3u);
     else if (fgOut == FGOutput::FSRFG)
-        outEligible = (outMult >= 3u);
+        outEligible = (outMult >= 2u);
 }
 
 void SyncPresenterBoost(bool enable)
@@ -299,10 +317,11 @@ void SyncPresenterBoost(bool enable)
     t_presenterBoosted = enable;
 }
 
-int SleepStaggerUntilNs(uint64_t deadlineNs, uint64_t batchId)
+int SleepStaggerUntilNs(uint64_t deadlineNs, uint64_t batchId, bool cappedMode)
 {
     FrameLimit::ensureHighResTimerResolution();
-    SyncPresenterBoost(Config::Instance()->FramerateLimitPriorityBoost.value_or_default());
+    // Never boost presenter thread priority above game render/sim threads under Proton/ntsync
+    SyncPresenterBoost(false);
 
     struct SleepingGuard
     {
@@ -311,7 +330,8 @@ int SleepStaggerUntilNs(uint64_t deadlineNs, uint64_t batchId)
     } sleepGuard;
 
     const std::atomic<bool>* appShuttingDown = &State::Instance().isShuttingDown;
-    auto shouldAbort = [batchId, appShuttingDown]() -> bool
+    const uint64_t abortBacklog = cappedMode ? 2ULL : 1ULL;
+    auto shouldAbort = [batchId, abortBacklog, appShuttingDown]() -> bool
     {
         if (appShuttingDown->load(std::memory_order_relaxed) || g_shuttingDown.load(std::memory_order_relaxed) ||
             !g_fgSubframeActive.load(std::memory_order_acquire))
@@ -320,7 +340,7 @@ int SleepStaggerUntilNs(uint64_t deadlineNs, uint64_t batchId)
         }
 
         const uint64_t gameSeq = g_gameBatchSeq.load(std::memory_order_acquire);
-        return gameSeq >= batchId && (gameSeq - batchId) >= 2ULL;
+        return gameSeq >= batchId && (gameSeq - batchId) >= abortBacklog;
     };
 
     static PFN_NtWaitForSingleObject pfnNtWaitForSingleObject = []() -> PFN_NtWaitForSingleObject
@@ -422,10 +442,9 @@ void FgVirtualVsync::onGamePresentStart()
         const bool isCapped = capFps > 0.0f;
         if (wasCapped && !isCapped)
         {
-            // Wipe capped EMA when removing an FPS cap so stale limited frame intervals don't stall uncapped subframes
-            g_game.baseFrameIntervalEmaNs = 0.0;
-            g_game.baseFrameSamples = 0;
-            g_game.outlierSpikeStreak = 0;
+            // Wipe capped window when removing an FPS cap so stale limited frame intervals don't stall uncapped subframes
+            g_game.recentHead = 0;
+            g_game.recentCount = 0;
         }
         g_game.lastCapFps = capFps;
 
@@ -434,51 +453,19 @@ void FgVirtualVsync::onGamePresentStart()
             const uint64_t rawDt = now - g_game.lastGamePresentNs;
             if (rawDt > kStaleBatchGapNs)
             {
-                g_game.baseFrameIntervalEmaNs = 0.0;
-                g_game.baseFrameSamples = 0;
-                g_game.outlierSpikeStreak = 0;
+                g_game.recentHead = 0;
+                g_game.recentCount = 0;
             }
             else if (rawDt >= 1'000'000ULL && rawDt <= 250'000'000ULL)
             {
                 uint64_t dt = rawDt;
-                // Strip presenter-induced backpressure (>1.5ms swapchain/waitable blocking) so it cannot ratchet EMA up
-                if (g_fgSubframeActive.load(std::memory_order_relaxed) && waitNs > 1'500'000ULL)
-                {
-                    if (g_game.baseFrameIntervalEmaNs > 0.0 && static_cast<double>(dt) > g_game.baseFrameIntervalEmaNs)
-                    {
-                        const uint64_t excessWait = waitNs - 500'000ULL;
-                        const uint64_t maxStrip = dt - static_cast<uint64_t>(g_game.baseFrameIntervalEmaNs);
-                        dt -= std::min(excessWait, maxStrip);
-                    }
-                    else if (g_game.baseFrameIntervalEmaNs <= 0.0 && dt > waitNs)
-                    {
-                        dt = std::max<uint64_t>(dt - waitNs, 1'000'000ULL);
-                    }
-                }
+                // Unconditionally strip presenter/waitable blocking wait so backpressure can never inflate the base interval
+                if (g_fgSubframeActive.load(std::memory_order_relaxed) && waitNs > 250'000ULL && dt > waitNs)
+                    dt = std::max<uint64_t>(dt - waitNs, 1'000'000ULL);
 
-                const double dtF = static_cast<double>(dt);
-                if (g_game.baseFrameIntervalEmaNs <= 0.0)
-                {
-                    g_game.baseFrameIntervalEmaNs = dtF;
-                    g_game.outlierSpikeStreak = 0;
-                }
-                else if (g_game.baseFrameSamples >= 4 && dtF > g_game.baseFrameIntervalEmaNs * 2.5)
-                {
-                    if (++g_game.outlierSpikeStreak >= 3)
-                    {
-                        g_game.baseFrameIntervalEmaNs = 0.25 * dtF + 0.75 * g_game.baseFrameIntervalEmaNs;
-                        g_game.outlierSpikeStreak = 0;
-                    }
-                }
-                else
-                {
-                    g_game.outlierSpikeStreak = 0;
-                    const double alpha = (dtF < g_game.baseFrameIntervalEmaNs) ? 0.30 : 0.12;
-                    g_game.baseFrameIntervalEmaNs = alpha * dtF + (1.0 - alpha) * g_game.baseFrameIntervalEmaNs;
-                }
-
-                if (g_game.baseFrameSamples < 1000)
-                    ++g_game.baseFrameSamples;
+                g_game.recentBaseNs[g_game.recentHead] = dt;
+                g_game.recentHead = (g_game.recentHead + 1) % g_game.recentBaseNs.size();
+                g_game.recentCount = std::min(g_game.recentCount + 1, g_game.recentBaseNs.size());
             }
         }
         g_game.lastGamePresentNs = now;
@@ -487,9 +474,7 @@ void FgVirtualVsync::onGamePresentStart()
         auto& slot = g_batchRing[nextSeq & kBatchRingMask];
         slot.batchId = nextSeq;
         slot.submitNs = now;
-        slot.baseIntervalNs = (g_game.baseFrameSamples >= 4 && g_game.baseFrameIntervalEmaNs > 0.0)
-                                  ? static_cast<uint64_t>(std::llround(g_game.baseFrameIntervalEmaNs))
-                                  : 0ULL;
+        slot.baseIntervalNs = ComputeFastBaseIntervalNs(g_game);
         slot.mult = mult;
         slot.actualFrames.store(mult, std::memory_order_relaxed);
         slot.capFps = capFps;
@@ -498,11 +483,13 @@ void FgVirtualVsync::onGamePresentStart()
         g_gameHasActiveBatch.store(eligible, std::memory_order_relaxed);
     }
 
-    // Wake sleeping presenter only if it has fallen 2+ batches behind (never spuriously on normal 1-frame pipelining)
+    // In uncapped/below-cap mode, wake immediately when the next real frame arrives (backlog >= 1) for 0% FPS loss.
+    // In cap-locked mode, allow 1-frame pipelining (wake at backlog >= 2) for flat frame pacing.
     if (g_presenterSleeping.load(std::memory_order_acquire))
     {
         const uint64_t presSeq = g_presenterBatchSeq.load(std::memory_order_acquire);
-        if (nextSeq > presSeq && (nextSeq - presSeq) >= 2ULL)
+        const uint64_t wakeBacklog = g_cappedPacingActive.load(std::memory_order_acquire) ? 2ULL : 1ULL;
+        if (nextSeq > presSeq && (nextSeq - presSeq) >= wakeBacklog)
         {
             if (HANDLE ev = GetFgWakeEvent())
                 SetEvent(ev);
@@ -708,14 +695,23 @@ FgPresentPlan FgVirtualVsync::planOutputPresent(bool fromVulkan, FgPresentMode p
                                       100'000.0 * multD, 100'000'000.0 * multD)
                          : 0.0;
             const double measuredBaseNs = static_cast<double>(batch.baseIntervalNs);
+            const bool meetingCap = isCapped && (measuredBaseNs <= 0.0 || measuredBaseNs <= capBaseNs * 1.03);
 
-            double effectiveBaseNs = 0.0;
-            if (isCapped)
-                effectiveBaseNs = (measuredBaseNs > capBaseNs * 1.04) ? measuredBaseNs : capBaseNs;
-            else
-                effectiveBaseNs = measuredBaseNs;
+            double idealStepNs = 0.0;
+            if (meetingCap)
+            {
+                // Regime A (capped & keeping up): lock to exact constant cap period for a razor-flat graph
+                idealStepNs = std::clamp(capBaseNs / multD, 100'000.0, 100'000'000.0);
+                g_pres.phaseCorrNs = std::clamp(g_pres.phaseCorrNs, -0.08 * idealStepNs, 0.0);
+            }
+            else if (measuredBaseNs > 0.0)
+            {
+                // Regime B (uncapped or dipping below cap): 6% headroom burst-spreader with zero positive correction
+                idealStepNs = std::clamp((measuredBaseNs / multD) * 0.94, 100'000.0, 100'000'000.0);
+                g_pres.phaseCorrNs = std::clamp(g_pres.phaseCorrNs, -0.15 * idealStepNs, 0.0);
+            }
 
-            if (effectiveBaseNs <= 0.0)
+            if (idealStepNs <= 0.0)
             {
                 g_pres.currentBatchId = nextBatchSeq;
                 g_pres.currentBatchExpected = std::max<uint32_t>(batch.actualFrames, 1u);
@@ -723,13 +719,13 @@ FgPresentPlan FgVirtualVsync::planOutputPresent(bool fromVulkan, FgPresentMode p
                 g_pres.activeMult = batch.mult;
                 g_pres.lastCapFps = batch.capFps;
                 g_pres.lastFromVulkan = fromVulkan;
+                g_pres.currentBatchCapped = false;
+                g_cappedPacingActive.store(false, std::memory_order_release);
                 g_presenterBatchSeq.store(nextBatchSeq, std::memory_order_release);
                 g_fgSubframeActive.store(false, std::memory_order_release);
                 disableBoost = true;
                 break;
             }
-
-            const double idealStepNs = std::clamp(effectiveBaseNs / multD, 100'000.0, 100'000'000.0);
 
             // Bypass CPU pacing ONLY when strict FIFO is genuinely VBlank-locked at 1:1 refresh;
             // FIFO_RELAXED / FIFO_LATEST_READY and VRR-below-refresh always need Virtual VSync!
@@ -745,8 +741,10 @@ FgPresentPlan FgVirtualVsync::planOutputPresent(bool fromVulkan, FgPresentMode p
                 g_pres.activeMult = batch.mult;
                 g_pres.lastCapFps = batch.capFps;
                 g_pres.lastFromVulkan = fromVulkan;
+                g_pres.currentBatchCapped = false;
                 g_pres.nextTargetNs = 0;
                 g_pres.batchDeadlineEndNs = 0;
+                g_cappedPacingActive.store(false, std::memory_order_release);
                 g_presenterBatchSeq.store(nextBatchSeq, std::memory_order_release);
                 g_liveMultiplier.store(0, std::memory_order_relaxed);
                 g_hwScheduledActive.store(false, std::memory_order_release);
@@ -764,8 +762,9 @@ FgPresentPlan FgVirtualVsync::planOutputPresent(bool fromVulkan, FgPresentMode p
             g_pres.lastCapFps = batch.capFps;
             g_pres.lastFromVulkan = fromVulkan;
             g_pres.idealStepNs = idealStepNs;
-            g_pres.phaseCorrNs = std::clamp(g_pres.phaseCorrNs, -0.15 * idealStepNs, 0.04 * idealStepNs);
+            g_pres.currentBatchCapped = meetingCap;
             g_pres.curBatchUsedHwSchedule = false;
+            g_cappedPacingActive.store(meetingCap, std::memory_order_release);
 
             const uint64_t stepNs = std::clamp<uint64_t>(
                 static_cast<uint64_t>(std::llround(idealStepNs + g_pres.phaseCorrNs)), 100'000ULL, 100'000'000ULL);
@@ -773,26 +772,12 @@ FgPresentPlan FgVirtualVsync::planOutputPresent(bool fromVulkan, FgPresentMode p
             g_pres.lastStepNs = stepNs;
 
             const uint64_t backlog = (latestSeq > nextBatchSeq) ? (latestSeq - nextBatchSeq) : 0ULL;
+            const uint64_t abortBacklog = meetingCap ? 2ULL : 1ULL;
             const bool isFinal = (g_pres.currentBatchExpected <= 1u);
-            uint64_t deadlineNs = 0;
-            bool forceCpuWait = false;
 
-            if (backlog < 2ULL && !isFinal && g_pres.lastBatchHadHwScheduled && g_pres.lastScheduledTargetNs > now)
-            {
-                if ((g_pres.lastScheduledTargetNs - now) > stepNs)
-                {
-                    // Prevent queueing >1 full batch into compositor under HW scheduling
-                    deadlineNs = g_pres.lastScheduledTargetNs - (stepNs / 2ULL);
-                    forceCpuWait = true;
-                }
-                else
-                {
-                    deadlineNs = g_pres.lastScheduledTargetNs + stepNs;
-                }
-            }
-
-            const uint64_t effectiveEdge = (deadlineNs > now) ? deadlineNs : now;
-            if (!isFinal && backlog < 2ULL)
+            // Subframe 0 of every batch always presents immediately (no future-chained target drift)
+            const uint64_t effectiveEdge = now;
+            if (!isFinal && backlog < abortBacklog)
             {
                 g_pres.nextTargetNs = effectiveEdge + stepNs;
                 g_pres.batchDeadlineEndNs = effectiveEdge + stepNs * g_pres.currentBatchExpected;
@@ -810,12 +795,14 @@ FgPresentPlan FgVirtualVsync::planOutputPresent(bool fromVulkan, FgPresentMode p
             plan.active = true;
             plan.batchId = nextBatchSeq;
             plan.multiplier = batch.mult;
-            plan.deadlineNs = (backlog >= 2ULL || isFinal) ? 0ULL : deadlineNs;
+            plan.deadlineNs = 0ULL;
             plan.stepNs = stepNs;
             plan.isBatchStart = true;
             plan.isSubframeFinal = isFinal;
-            plan.backlogFlush = (backlog >= 2ULL);
-            plan.forceCpuWait = (backlog < 2ULL && !isFinal) && forceCpuWait;
+            plan.backlogFlush = (backlog >= abortBacklog);
+            plan.cappedMode = meetingCap;
+            // Avoid compositor present-timing refresh quantization on Linux/Wayland/RADV or when uncapped
+            plan.forceCpuWait = !meetingCap || State::Instance().isRunningOnLinux;
             break;
         }
 
@@ -839,9 +826,10 @@ FgPresentPlan FgVirtualVsync::planOutputPresent(bool fromVulkan, FgPresentMode p
         const bool isFinal = (g_pres.currentBatchDone >= g_pres.currentBatchExpected);
         const uint64_t stepNs = g_pres.currentStepNs > 0 ? g_pres.currentStepNs : 1'000'000ULL;
         const uint64_t backlog = (latestSeq > g_pres.currentBatchId) ? (latestSeq - g_pres.currentBatchId) : 0ULL;
+        const uint64_t abortBacklog = g_pres.currentBatchCapped ? 2ULL : 1ULL;
 
         uint64_t deadlineNs = 0;
-        if (backlog >= 2ULL)
+        if (backlog >= abortBacklog)
         {
             deadlineNs = 0;
             g_pres.nextTargetNs = 0;
@@ -875,6 +863,8 @@ FgPresentPlan FgVirtualVsync::planOutputPresent(bool fromVulkan, FgPresentMode p
         plan.stepNs = stepNs;
         plan.isBatchStart = false;
         plan.isSubframeFinal = isFinal;
+        plan.cappedMode = g_pres.currentBatchCapped;
+        plan.forceCpuWait = !g_pres.currentBatchCapped || State::Instance().isRunningOnLinux;
     } while (false);
 
     if (disableBoost)
@@ -887,7 +877,7 @@ void FgVirtualVsync::sleepForPlan(const FgPresentPlan& plan)
     if (!plan.active || plan.deadlineNs == 0 || plan.hwScheduled)
         return;
 
-    if (const int res = SleepStaggerUntilNs(plan.deadlineNs, plan.batchId); res != 0)
+    if (const int res = SleepStaggerUntilNs(plan.deadlineNs, plan.batchId, plan.cappedMode); res != 0)
     {
         static bool errorLogged = false;
         if (!errorLogged)
@@ -935,8 +925,9 @@ void FgVirtualVsync::onOutputPresentEnd(const FgPresentPlan& plan, bool succeede
                 g_pres.phaseCorrNs += gain * (gapErrNs / multD);
             }
 
-            g_pres.phaseCorrNs =
-                std::clamp(g_pres.phaseCorrNs, -0.15 * g_pres.idealStepNs, 0.04 * g_pres.idealStepNs);
+            // Strictly <= 0 so Virtual VSync can tighten step slightly when behind, never stretch slower than target
+            const double minCorr = g_pres.currentBatchCapped ? (-0.08 * g_pres.idealStepNs) : (-0.15 * g_pres.idealStepNs);
+            g_pres.phaseCorrNs = std::clamp(g_pres.phaseCorrNs, minCorr, 0.0);
         }
 
         if (plan.isSubframeFinal)

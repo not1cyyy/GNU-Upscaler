@@ -33,6 +33,7 @@ struct FgPresentPlan
     bool isSubframeFinal = false;
     bool backlogFlush = false;
     bool forceCpuWait = false;
+    bool cappedMode = false;
 };
 
 class FgVirtualVsync
