@@ -775,8 +775,18 @@ FgPresentPlan FgVirtualVsync::planOutputPresent(bool fromVulkan, FgPresentMode p
             const uint64_t abortBacklog = meetingCap ? 2ULL : 1ULL;
             const bool isFinal = (g_pres.currentBatchExpected <= 1u);
 
-            // Subframe 0 of every batch always presents immediately (no future-chained target drift)
-            const uint64_t effectiveEdge = now;
+            // Uncapped subframe 0 always presents immediately (0% FPS loss).
+            // In cap-locked mode, gently phase-lock early subframe 0 arrivals to lastBatchFinalEdgeNs + stepNs
+            // (capped to stepNs/2 so late frames are never delayed) to eliminate the inter-batch sawtooth.
+            uint64_t deadlineNs = 0ULL;
+            if (meetingCap && !isFinal && backlog < abortBacklog && g_pres.lastBatchFinalEdgeNs > 0)
+            {
+                const uint64_t idealStart = g_pres.lastBatchFinalEdgeNs + stepNs;
+                if (idealStart > now)
+                    deadlineNs = now + std::min<uint64_t>(idealStart - now, stepNs / 2ULL);
+            }
+
+            const uint64_t effectiveEdge = (deadlineNs > now) ? deadlineNs : now;
             if (!isFinal && backlog < abortBacklog)
             {
                 g_pres.nextTargetNs = effectiveEdge + stepNs;
@@ -795,7 +805,7 @@ FgPresentPlan FgVirtualVsync::planOutputPresent(bool fromVulkan, FgPresentMode p
             plan.active = true;
             plan.batchId = nextBatchSeq;
             plan.multiplier = batch.mult;
-            plan.deadlineNs = 0ULL;
+            plan.deadlineNs = (backlog >= abortBacklog || isFinal) ? 0ULL : deadlineNs;
             plan.stepNs = stepNs;
             plan.isBatchStart = true;
             plan.isSubframeFinal = isFinal;
@@ -917,6 +927,11 @@ void FgVirtualVsync::onOutputPresentEnd(const FgPresentPlan& plan, bool succeede
             if (plan.backlogFlush)
             {
                 g_pres.phaseCorrNs -= 0.04 * g_pres.idealStepNs;
+            }
+            else if (g_pres.currentBatchCapped)
+            {
+                // Decay back to 0 in cap-locked mode so stepNs stays pinned to the exact cap period
+                g_pres.phaseCorrNs *= 0.85;
             }
             else if (tailGapNs < static_cast<uint64_t>(baseEstNs * 1.5))
             {

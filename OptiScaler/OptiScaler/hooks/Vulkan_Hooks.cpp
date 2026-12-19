@@ -314,12 +314,14 @@ static void FGOutputDestroySwapchain(VkDevice device, VkSwapchainKHR swapchain, 
 // FG outputs present the real and the generated frames through this
 static VkResult FGOutputQueuePresent(VkQueue queue, const VkPresentInfoKHR* pPresentInfo)
 {
-    MenuCommon::FGOutputPresent();
     Lfx2Device::vk_driver_present();
     if (o_QueuePresentKHR == nullptr)
         return VK_ERROR_INITIALIZATION_FAILED;
     if (pPresentInfo == nullptr || pPresentInfo->swapchainCount != 1)
+    {
+        MenuCommon::FGOutputPresent();
         return o_QueuePresentKHR(queue, pPresentInfo);
+    }
 
     VkPresentInfoKHR localPresentInfo = *pPresentInfo;
     const auto presentMode = ToFgPresentMode(VulkanFrameSync::GetEffectivePresentMode(&localPresentInfo));
@@ -331,6 +333,9 @@ static VkResult FGOutputQueuePresent(VkQueue queue, const VkPresentInfoKHR* pPre
 
     if (fgPlan.active && fgPlan.deadlineNs > 0 && !fgPlan.hwScheduled)
         FgVirtualVsync::sleepForPlan(fgPlan);
+
+    // Record overlay present cadence right after pacing sleep so the graph reflects actual present spacing
+    MenuCommon::FGOutputPresent();
 
     const uint64_t submitNs = Util::GetTimestamp();
     const VkResult res = o_QueuePresentKHR(queue, &localPresentInfo);
