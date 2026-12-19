@@ -286,6 +286,22 @@ class Reproject
     std::atomic<bool> _cursorPaused = false;
     std::atomic<float> _activePivotDepth = 0.0f;
 
+    enum class WorldUpAxis : uint8_t
+    {
+        Unknown = 0,
+        PosZ,
+        PosY,
+        NegY
+    };
+
+    WorldUpAxis _worldUpAxis = WorldUpAxis::Unknown;
+    float _upWeightY = 0.0f;
+    float _upWeightZ = 0.0f;
+    double _lastMouseMoveMs = 0.0;
+    std::atomic<bool> _calibrating = true;
+
+    static void RemapToZUp(float v[3], WorldUpAxis axis);
+
     // Direction cache, ping-ponged cubemaps
     uint32_t _cacheIndex = 0; // the one with the newest data
     DirectX::XMFLOAT3 _cacheOrigin {};
@@ -331,6 +347,7 @@ class Reproject
     bool IsBypassed() const { return _bypass; }
     bool IsThirdPersonProtected() const { return _thirdPersonProtected.load(std::memory_order_relaxed); }
     bool IsCursorPaused() const { return _cursorPaused.load(std::memory_order_relaxed); }
+    bool IsCalibrating() const { return _calibrating.load(std::memory_order_relaxed); }
     float ActiveOrbitPivotDepth() const { return _activePivotDepth.load(std::memory_order_relaxed); }
 
     virtual ~Reproject() = default;

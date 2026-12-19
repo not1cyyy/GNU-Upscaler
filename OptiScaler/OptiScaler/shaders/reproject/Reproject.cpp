@@ -38,6 +38,26 @@ float ViewZToNdcDepth(float viewZ, float camNear, float camFar, bool invertedDep
 }
 } // namespace
 
+void Reproject::RemapToZUp(float v[3], WorldUpAxis axis)
+{
+    if (axis == WorldUpAxis::PosY)
+    {
+        // Proper rotation (det = +1) mapping +Y -> +Z: (x, y, z) -> (x, -z, y)
+        const float y = v[1];
+        const float z = v[2];
+        v[1] = -z;
+        v[2] = y;
+    }
+    else if (axis == WorldUpAxis::NegY)
+    {
+        // Proper rotation (det = +1) mapping -Y -> +Z: (x, y, z) -> (x, z, -y)
+        const float y = v[1];
+        const float z = v[2];
+        v[1] = z;
+        v[2] = -y;
+    }
+}
+
 void Reproject::FilloutStruct(FilloutData data, ReprojectionParams& params)
 {
     // Written StatsLatency stats dispatches ago, the next one reuses the slot
@@ -72,6 +92,57 @@ void Reproject::FilloutStruct(FilloutData data, ReprojectionParams& params)
         negate(data.cameraPosition);
         negate(data.cameraPrevPosition);
     }
+
+    // Auto-detect world up axis (+Z vs +Y/-Y) so Y-up engines (RE Engine, Unity, etc.) match Z-up math and latch shader
+    const float upLen = std::sqrt(data.cameraUp[0] * data.cameraUp[0] + data.cameraUp[1] * data.cameraUp[1] +
+                                  data.cameraUp[2] * data.cameraUp[2]);
+    if (upLen > 0.5f)
+    {
+        const float ny = data.cameraUp[1] / upLen;
+        const float nz = data.cameraUp[2] / upLen;
+
+        if (_worldUpAxis == WorldUpAxis::Unknown)
+        {
+            _upWeightY = ny;
+            _upWeightZ = nz;
+        }
+        else
+        {
+            _upWeightY = std::lerp(_upWeightY, ny, 0.15f);
+            _upWeightZ = std::lerp(_upWeightZ, nz, 0.15f);
+        }
+
+        WorldUpAxis detectedAxis = WorldUpAxis::Unknown;
+        if (std::abs(_upWeightY) > std::abs(_upWeightZ) * 1.25f && std::abs(_upWeightY) > 0.5f)
+            detectedAxis = _upWeightY >= 0.0f ? WorldUpAxis::PosY : WorldUpAxis::NegY;
+        else if (std::abs(_upWeightZ) > 0.5f)
+            detectedAxis = WorldUpAxis::PosZ;
+
+        if (detectedAxis != WorldUpAxis::Unknown && detectedAxis != _worldUpAxis)
+        {
+            const char* axisName =
+                detectedAxis == WorldUpAxis::PosY ? "+Y" : (detectedAxis == WorldUpAxis::NegY ? "-Y" : "+Z");
+            LOG_INFO("Reproject world up axis detected: {}", axisName);
+
+            _worldUpAxis = detectedAxis;
+            for (auto& cal : _calibration)
+                cal.Reset();
+            _isFirstFrame = true;
+            _camVelYaw = 0.0f;
+            _camVelPitch = 0.0f;
+            _cacheValid = false;
+            _smoothedOrbitPivotDepth = 0.0f;
+        }
+    }
+
+    RemapToZUp(data.cameraRight, _worldUpAxis);
+    RemapToZUp(data.cameraUp, _worldUpAxis);
+    RemapToZUp(data.cameraForward, _worldUpAxis);
+    RemapToZUp(data.cameraPosition, _worldUpAxis);
+    RemapToZUp(data.cameraPrevRight, _worldUpAxis);
+    RemapToZUp(data.cameraPrevUp, _worldUpAxis);
+    RemapToZUp(data.cameraPrevForward, _worldUpAxis);
+    RemapToZUp(data.cameraPrevPosition, _worldUpAxis);
 
     params.ScreenWidth = data.screenWidth;
     params.ScreenHeight = data.screenHeight;
@@ -254,7 +325,7 @@ void Reproject::FilloutStruct(FilloutData data, ReprojectionParams& params)
             _lastCursorCheckMs = nowMs;
             CURSORINFO ci {};
             ci.cbSize = sizeof(CURSORINFO);
-            _cursorVisible = (GetCursorInfo(&ci) != 0) && ((ci.flags & CURSOR_SHOWING) != 0);
+            _cursorVisible = (GetCursorInfo(&ci) != 0) && ((ci.flags & CURSOR_SHOWING) != 0) && (ci.hCursor != nullptr);
         }
         cursorPaused = _cursorVisible;
     }
@@ -270,11 +341,13 @@ void Reproject::FilloutStruct(FilloutData data, ReprojectionParams& params)
 
     if (_thirdPerson)
     {
-        if (Config::Instance()->ReprojectionThirdPersonProtect.value_or_default() &&
+        if (Config::Instance()->ReprojectionThirdPersonProtect.value_or_default() && parallaxScale > 0.0f &&
             _smoothedOrbitPivotDepth > 0.0f && parallaxValid)
         {
             const float charDepthZ = _smoothedOrbitPivotDepth * 1.25f;
-            const float charCutoff = ViewZToNdcDepth(charDepthZ, camNear, params.CameraFar, data.invertedDepth);
+            float charCutoff = ViewZToNdcDepth(charDepthZ, camNear, params.CameraFar, data.invertedDepth);
+            charCutoff = data.invertedDepth ? std::clamp(charCutoff, 0.02f, 0.999f)
+                                            : std::clamp(charCutoff, 0.001f, 0.98f);
             params.DepthCutoff =
                 data.invertedDepth ? std::min(params.DepthCutoff, charCutoff) : std::max(params.DepthCutoff, charCutoff);
             params.CutoffExpandPx = std::max(params.CutoffExpandPx, 3u);
@@ -287,19 +360,25 @@ void Reproject::FilloutStruct(FilloutData data, ReprojectionParams& params)
     }
     else
     {
-        // 1st-person near-depth weapon/hands exclusion
+        // 1st-person near-depth weapon/hands exclusion (requires valid parallaxScale so world units match depth)
         const float nearExclusion = Config::Instance()->ReprojectionNearExclusion.value_or_default();
-        if (nearExclusion > 0.0f && parallaxValid)
+        if (nearExclusion > 0.0f && parallaxValid && parallaxScale > 0.0f)
         {
-            const float nearZ = (parallaxScale > 0.0f) ? (nearExclusion / parallaxScale) : nearExclusion;
-            const float nearCutoff = ViewZToNdcDepth(nearZ, camNear, params.CameraFar, data.invertedDepth);
+            const float nearZ = nearExclusion / parallaxScale;
+            float nearCutoff = ViewZToNdcDepth(nearZ, camNear, params.CameraFar, data.invertedDepth);
+            nearCutoff = data.invertedDepth ? std::clamp(nearCutoff, 0.02f, 0.999f)
+                                            : std::clamp(nearCutoff, 0.001f, 0.98f);
             params.DepthCutoff =
                 data.invertedDepth ? std::min(params.DepthCutoff, nearCutoff) : std::max(params.DepthCutoff, nearCutoff);
         }
     }
 
+    // Gate mouse warp until calibration converges so uncalibrated sensitivity/sign never swings the camera wildly
+    const bool calibrated = calibration.sampleCount >= 20 && calibration.Fit() >= 0.45f;
+    _calibrating.store(!calibrated, std::memory_order_relaxed);
+
     _thirdPersonProtected.store(thirdPersonProtected, std::memory_order_relaxed);
-    _bypass = cursorPaused || thirdPersonBypass;
+    _bypass = cursorPaused || thirdPersonBypass || !calibrated;
 
     // The camera has the input up to the simulation start _inputLag frames before the frame's own
     XMINT2 mouseDeltaSinceSim = data.mouseDeltaSinceSim;
@@ -317,12 +396,15 @@ void Reproject::FilloutStruct(FilloutData data, ReprojectionParams& params)
     const float maxAngleRad = maxAngleDeg * (std::numbers::pi_v<float> / 180.0f);
     const bool mouseStill = (mouseDeltaSinceSim.x == 0 && mouseDeltaSinceSim.y == 0 &&
                              _simDeltas[0].x == 0 && _simDeltas[0].y == 0);
+    const double nowMs = Util::MillisecondsNow();
+    if (!mouseStill)
+        _lastMouseMoveMs = nowMs;
 
     bool useCameraFollow = false;
     XMINT2 finalMouseDelta = _bypass ? XMINT2 { 0, 0 } : mouseDeltaSinceSim;
 
-    if (!_bypass && mouseStill && Config::Instance()->ReprojectionFollowCamera.value_or_default() &&
-        pixelAngle > 0.0f)
+    if (!_bypass && mouseStill && (nowMs - _lastMouseMoveMs >= 500.0) &&
+        Config::Instance()->ReprojectionFollowCamera.value_or_default() && pixelAngle > 0.0f)
     {
         const float extrapYaw = std::clamp(_camVelYaw * 0.5f, -maxAngleRad, maxAngleRad);
         const float extrapPitch = std::clamp(_camVelPitch * 0.5f, -maxAngleRad, maxAngleRad);

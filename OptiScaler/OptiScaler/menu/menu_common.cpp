@@ -6384,7 +6384,12 @@ void MenuCommon::RenderFrameGenerationRuntimeSettings(RenderMenuContext& ctx)
     {
         ScopedCard card { "Reprojection Settings" };
 
-        if (reprojectionOutput->IsActive() && reprojectionOutput->IsReprojectionActive())
+        if (reprojectionOutput->IsActive() && reprojectionOutput->GetReproject() &&
+            reprojectionOutput->GetReproject()->IsCalibrating())
+        {
+            ImGui::TextColored(StatusWarn(), "Calibrating mouse sensitivity (move camera)");
+        }
+        else if (reprojectionOutput->IsActive() && reprojectionOutput->IsReprojectionActive())
         {
             ImGui::Text("Updated camera rotation by: %.1fms",
                         (float) reprojectionOutput->GetLastTimeSinceSimStartNs() / 1'000'000.f);

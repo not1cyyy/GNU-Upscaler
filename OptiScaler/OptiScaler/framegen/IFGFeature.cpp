@@ -372,7 +372,7 @@ void IFGFeature::FilloutReprojectionData(FilloutData& data, int fIndex)
     std::memcpy(data.cameraPrevForward, _cameraForward[previousIndex], 3 * sizeof(float));
     std::memcpy(data.cameraPosition, _cameraPosition[fIndex], 3 * sizeof(float));
     data.cameraNear = _cameraNear[fIndex];
-    data.cameraFar = _cameraFar[fIndex];
+    data.cameraFar = IsInfiniteDepth() ? 0.0f : _cameraFar[fIndex];
 
     data.hasPrevCamera = _frameCount > 1;
     std::memcpy(data.cameraPrevUp, _cameraUp[previousIndex], 3 * sizeof(float));

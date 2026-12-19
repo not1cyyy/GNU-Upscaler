@@ -1782,14 +1782,19 @@ bool XeFG_Dx12::SetResource(Dx12Resource* inputResource)
         inputResource->validity = FG_ResourceValidity::UntilPresent;
     }
 
+    const bool reprojectionNeedsCopy = Config::Instance()->FGReprojectionEnabled.value_or_default() && IsActive();
+
     if (type == FG_ResourceType::HudlessColor)
     {
         if (Config::Instance()->FGDisableHudless.value_or_default())
             return false;
 
         // Making a copy if it's just valid now to be able to use it later
-        if (State::Instance().fgHudlessCompare && inputResource->validity == FG_ResourceValidity::ValidNow)
+        if ((State::Instance().fgHudlessCompare || reprojectionNeedsCopy) &&
+            inputResource->validity == FG_ResourceValidity::ValidNow)
+        {
             inputResource->validity = FG_ResourceValidity::ValidButMakeCopy;
+        }
 
         if (!_noHudless[fIndex] && (_frameResources[fIndex][type].validity == FG_ResourceValidity::ValidNow))
         {
@@ -1832,6 +1837,12 @@ bool XeFG_Dx12::SetResource(Dx12Resource* inputResource)
     if ((type == FG_ResourceType::Depth || type == FG_ResourceType::Velocity) && _frameResources[fIndex].contains(type))
     {
         return false;
+    }
+
+    if (reprojectionNeedsCopy && (type == FG_ResourceType::Depth || type == FG_ResourceType::Velocity) &&
+        inputResource->validity == FG_ResourceValidity::ValidNow && inputResource->cmdList != nullptr)
+    {
+        inputResource->validity = FG_ResourceValidity::ValidButMakeCopy;
     }
 
     if (inputResource->cmdList == nullptr && inputResource->validity == FG_ResourceValidity::ValidNow)
@@ -1919,15 +1930,17 @@ bool XeFG_Dx12::SetResource(Dx12Resource* inputResource)
         }
     }
 
-    // Skip redundant full-screen HUDless resource copy when zero-copy is enabled
+    // Skip redundant full-screen HUDless resource copy when zero-copy is enabled (unless reprojection needs it)
     if (type == FG_ResourceType::HudlessColor && Config::Instance()->FGZeroCopyHudless.value_or_default() &&
-        !State::Instance().fgHudlessCompare && fResource->validity == FG_ResourceValidity::ValidButMakeCopy)
+        !State::Instance().fgHudlessCompare && !reprojectionNeedsCopy &&
+        fResource->validity == FG_ResourceValidity::ValidButMakeCopy)
     {
         fResource->validity = FG_ResourceValidity::UntilPresent;
     }
 
     // We usually don't copy any resources for XeFG, the ones with this tag are the exception
-    if (inputResource->cmdList != nullptr && fResource->validity == FG_ResourceValidity::ValidButMakeCopy)
+    if (fResource->copy == nullptr && inputResource->cmdList != nullptr &&
+        fResource->validity == FG_ResourceValidity::ValidButMakeCopy)
     {
         LOG_DEBUG("Making a resource copy of: {}", magic_enum::enum_name(type));
 

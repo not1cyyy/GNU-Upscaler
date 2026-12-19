@@ -809,9 +809,9 @@ class Config
     CustomOptional<float> ReprojectionParallaxScale { 0.0f }; // when not auto, 0 = rotation only
     CustomOptional<bool> ReprojectionThirdPersonDetection { true };
     CustomOptional<bool> ReprojectionThirdPersonProtect { true }; // Mask 3rd-person character via orbit pivot depth instead of pausing
-    CustomOptional<float> ReprojectionNearExclusion { 0.75f };    // 1st-person near-depth exclusion in world units/metres (0 = off)
-    CustomOptional<bool> ReprojectionFollowCamera { true };       // Extrapolate camera rotation for gamepad smoothing when mouse is still
-    CustomOptional<bool> ReprojectionPauseOnCursor { true };      // Pause reprojection while the mouse cursor is visible (menus)
+    CustomOptional<float> ReprojectionNearExclusion { 0.0f };     // 1st-person near-depth exclusion in world units/metres (0 = off)
+    CustomOptional<bool> ReprojectionFollowCamera { false };      // Extrapolate camera rotation for gamepad smoothing when mouse is still
+    CustomOptional<bool> ReprojectionPauseOnCursor { false };     // Pause reprojection while the mouse cursor is visible (menus)
     CustomOptional<float> ReprojectionMaxAngleDeg { 10.0f };      // Maximum single-frame warp angle clamp in degrees
 
     // As per
