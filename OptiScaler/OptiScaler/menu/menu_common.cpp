@@ -1156,6 +1156,62 @@ static State::FfxVersionList* GetFfxVersionList(Upscaler upscaler, API api)
     return nullptr;
 }
 
+static std::string GetModuleFileNameUtf8(HMODULE mod)
+{
+    if (mod == nullptr)
+        return {};
+
+    wchar_t pathBuf[MAX_PATH] {};
+    if (GetModuleFileNameW(mod, pathBuf, MAX_PATH) == 0)
+        return {};
+
+    return wstring_to_string(std::filesystem::path(pathBuf).filename().wstring());
+}
+
+static HMODULE ResolveFfxVersionModule(const State::FfxVersionList* versions, const CustomFfxModule* customUpscaler,
+                                       int index)
+{
+    if (customUpscaler != nullptr)
+        return customUpscaler->module.dll;
+
+    if (versions == nullptr || index < 0 || index >= static_cast<int>(versions->ids.size()))
+        return nullptr;
+
+    const auto versionId = versions->ids[index];
+    if (versions == &State::Instance().ffxUpscalerVersionsDx12)
+        return FfxApiProxy::UpscalerModule(versionId);
+    if (versions == &State::Instance().ffxUpscalerVersionsVk)
+        return FfxApiProxy::UpscalerModuleVk(versionId);
+
+    return nullptr;
+}
+
+static const char* Fsr4ModelSuffix(FSR4Model model)
+{
+    switch (model)
+    {
+    case FSR4Model::FP8:
+        return "FP8";
+    case FSR4Model::INT8:
+        return "INT8";
+    case FSR4Model::INT8_2:
+        return "INT8 v2";
+    case FSR4Model::INT8Lite:
+        return "INT8 Lite";
+    default:
+        return FSR4Models::Name(model);
+    }
+}
+
+static std::string FormatFsr4ModelLabel(const std::string& dllName, FSR4Model model)
+{
+    const char* suffix = Fsr4ModelSuffix(model);
+    if (!dllName.empty())
+        return StrFmt("%s (%s)", dllName.c_str(), suffix);
+
+    return suffix;
+}
+
 static bool IsOn12(Upscaler upscaler)
 {
     switch (upscaler)
@@ -1348,7 +1404,26 @@ void MenuCommon::RenderUpscalerCombo(const API api, Upscaler currentUpscaler, co
         if (i > 0 && group(entry.upscaler) != group(entries[i - 1].upscaler))
             ImGui::Separator();
 
-        auto name = entry.custom.empty() ? upscalerName(entry.upscaler, entry.ffxIndex) : entry.custom;
+        std::string name;
+        if (entry.custom.empty())
+        {
+            name = upscalerName(entry.upscaler, entry.ffxIndex);
+        }
+        else
+        {
+            std::filesystem::path dllPath;
+            if (entry.upscaler == Upscaler::FFX)
+                dllPath = (api == API::Vulkan) ? CustomProviders::FfxVkDllPath(entry.custom)
+                                               : CustomProviders::FfxDllPath(entry.custom);
+            else if (entry.upscaler == Upscaler::DLSS)
+                dllPath = CustomProviders::NgxDllPath(entry.custom);
+
+            const std::string dllName = !dllPath.empty() ? wstring_to_string(dllPath.filename().wstring()) : "";
+            if (!dllName.empty() && _stricmp(dllName.c_str(), entry.custom.c_str()) != 0)
+                name = StrFmt("%s (%s)", entry.custom.c_str(), dllName.c_str());
+            else
+                name = entry.custom;
+        }
         auto label = StrFmt("%s##%d%s", name.c_str(), (int) entry.upscaler, entry.custom.c_str());
         // Folder names in Dx12Upscaler aren't case sensitive
         const bool selected =
@@ -4359,16 +4434,28 @@ void MenuCommon::RenderActiveUpscalerSettings(RenderMenuContext& ctx)
             ImGui::Spacing();
 
             const int ffxIndex = upscalerIndex.value_or_default();
-            auto currentName =
-                ffxIndex >= 0 && ffxIndex < versions->names.size() ? StrFmt("FSR %s", versions->names[ffxIndex]) : "";
+            auto formatFfxLabel = [&](int idx) -> std::string
+            {
+                if (idx < 0 || idx >= static_cast<int>(versions->names.size()))
+                    return "";
 
-            ImGui::PushItemWidth(150.0f * menuResScale);
+                const std::string dllName = GetModuleFileNameUtf8(ResolveFfxVersionModule(versions, customUpscaler, idx));
+                if (!dllName.empty())
+                    return StrFmt("FSR %s (%s)", versions->names[idx].c_str(), dllName.c_str());
+
+                return StrFmt("FSR %s", versions->names[idx].c_str());
+            };
+
+            auto currentName = formatFfxLabel(ffxIndex);
+
+            ImGui::PushItemWidth(260.0f * menuResScale);
 
             if (ImGui::BeginCombo("FFX Upscaler", currentName.c_str()))
             {
                 for (auto n : FfxVersionsNewestFirst(*versions))
                 {
-                    if (ImGui::Selectable(StrFmt("FSR %s##%d", versions->names[n], n).c_str(), ffxIndex == n) &&
+                    const auto itemName = formatFfxLabel(n);
+                    if (ImGui::Selectable(StrFmt("%s##%d", itemName.c_str(), n).c_str(), ffxIndex == n) &&
                         ffxIndex != n)
                     {
                         upscalerIndex = n;
@@ -4488,12 +4575,14 @@ void MenuCommon::RenderActiveUpscalerSettings(RenderMenuContext& ctx)
 
             if (auto models = FSR4Models::SelectableModels(upscalerModule); !models.empty())
             {
+                const std::string dllName = GetModuleFileNameUtf8(upscalerModule);
                 auto& selectedModel = config->Fsr4Model;
-                auto selectedName = selectedModel.has_value() ? FSR4Models::Name(selectedModel.value()) : "Auto";
+                const std::string selectedName =
+                    selectedModel.has_value() ? FormatFsr4ModelLabel(dllName, selectedModel.value()) : "Auto";
                 bool modelChanged = false;
 
-                ImGui::SetNextItemWidth(150.0f * menuResScale);
-                if (ImGui::BeginCombo("FSR4 Model", selectedName))
+                ImGui::SetNextItemWidth(260.0f * menuResScale);
+                if (ImGui::BeginCombo("FSR4 Model", selectedName.c_str()))
                 {
                     if (ImGui::Selectable("Auto", !selectedModel.has_value()) && selectedModel.has_value())
                     {
@@ -4503,7 +4592,9 @@ void MenuCommon::RenderActiveUpscalerSettings(RenderMenuContext& ctx)
 
                     for (auto model : models)
                     {
-                        if (ImGui::Selectable(FSR4Models::Name(model), selectedModel == model) &&
+                        const std::string modelLabel = FormatFsr4ModelLabel(dllName, model);
+                        if (ImGui::Selectable(StrFmt("%s##%d", modelLabel.c_str(), static_cast<int>(model)).c_str(),
+                                              selectedModel == model) &&
                             selectedModel != model)
                         {
                             selectedModel = model;
@@ -4525,7 +4616,10 @@ void MenuCommon::RenderActiveUpscalerSettings(RenderMenuContext& ctx)
 
                 ImGui::SameLine();
                 if (auto activeModel = FSR4Models::ActiveModel(upscalerModule))
-                    ImGui::TextDisabled("(Active: %s)", FSR4Models::Name(*activeModel));
+                {
+                    const std::string activeLabel = FormatFsr4ModelLabel(dllName, *activeModel);
+                    ImGui::TextDisabled("(Active: %s)", activeLabel.c_str());
+                }
                 else
                     ImGui::TextColored(StatusWarn(), "(Potential FSR3 fallback)");
             }
