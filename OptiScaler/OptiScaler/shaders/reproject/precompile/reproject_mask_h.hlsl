@@ -216,10 +216,49 @@ void CSMain(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : 
         return;
     }
 
+    int radius = int(CutoffExpandPx);
+
+    if (radius <= 8)
+    {
+        int r = clamp(radius, 0, 8);
+        int tileW = 16 + 2 * r;
+        int rowY = int(groupID.y * 16 + groupThreadID.y);
+        int baseX = int(groupID.x * 16) - r;
+        int sy = clamp(rowY, 0, int(DepthHeight) - 1);
+
+        int lx0 = int(groupThreadID.x);
+        int sx0 = clamp(baseX + lx0, 0, maxX);
+        float d0 = Depth.Load(int3(sx0, sy, 0));
+        s_RowMask[groupThreadID.y][lx0] = (InvertedDepth ? (d0 > DepthCutoff) : (d0 < DepthCutoff)) ? 1u : 0u;
+
+        int lx1 = lx0 + 16;
+        if (lx1 < tileW)
+        {
+            int sx1 = clamp(baseX + lx1, 0, maxX);
+            float d1 = Depth.Load(int3(sx1, sy, 0));
+            s_RowMask[groupThreadID.y][lx1] = (InvertedDepth ? (d1 > DepthCutoff) : (d1 < DepthCutoff)) ? 1u : 0u;
+        }
+
+        GroupMemoryBarrierWithGroupSync();
+
+        if (pixelCoord.x >= int(DepthWidth) || pixelCoord.y >= int(DepthHeight))
+            return;
+
+        uint hit = 0u;
+        for (int dx = -r; dx <= r; ++dx)
+            hit |= s_RowMask[groupThreadID.y][lx0 + r + dx];
+
+        float mask = hit != 0u ? 1.0f : 0.0f;
+
+        if (r == 0)
+            DepthMaskOut[pixelCoord] = mask;
+        else
+            DepthMaskTempOut[pixelCoord] = mask;
+        return;
+    }
+
     if (pixelCoord.x >= int(DepthWidth) || pixelCoord.y >= int(DepthHeight))
         return;
-
-    int radius = int(CutoffExpandPx);
 
     // Cutout if any depth in the window crosses the cutoff, so only min/max is needed
     float minDepth = 1.0f;

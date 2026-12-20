@@ -58,7 +58,7 @@ bool Bias_Vk::Dispatch(VkCommandBuffer InCmdList, VkImageView InResourceView, Vk
         InExtent.height == 0)
         return false;
 
-    if (!CreateImageResource(InExtent.width, InExtent.height, VK_FORMAT_R16G16B16A16_SFLOAT,
+    if (!CreateImageResource(InExtent.width, InExtent.height, VK_FORMAT_R16_SFLOAT,
                              VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT))
     {
         LOG_ERROR("[{0}] Failed to create intermediate image!", _name);

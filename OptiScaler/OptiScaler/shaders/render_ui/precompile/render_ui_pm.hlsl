@@ -1,5 +1,4 @@
-Texture2D<float4> UI : register(t0); 
-Texture2D<float4> BackBuffer : register(t1); 
+Texture2D<float4> UI : register(t0);
 SamplerState Sampler : register(s0);
 
 struct VSOut
@@ -17,14 +16,7 @@ VSOut VSMain(uint vid : SV_VertexID)
     return o;
 }
 
-
 float4 PSMain(VSOut i) : SV_Target
 {
-    float4 dst = BackBuffer.Sample(Sampler, i.uv); // dst = current swapchain color
-    float4 src = UI.Sample(Sampler, i.uv); // src = UI color
-
-    // Straight-alpha "source over":
-    float a = saturate(src.a);
-    float3 outRgb = src.rgb * a + dst.rgb * (1.0 - a);
-    return float4(outRgb, 1.0);
+    return UI.Sample(Sampler, i.uv);
 }

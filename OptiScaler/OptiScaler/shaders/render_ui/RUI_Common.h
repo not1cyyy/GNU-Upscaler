@@ -73,3 +73,28 @@ float4 PSMain(VSOut i) : SV_Target
     return float4(outRgb, 1.0);
 }
 )";
+
+static std::string ruiHwBlendCode = R"(
+Texture2D<float4> UI : register(t0);
+SamplerState Sampler : register(s0);
+
+struct VSOut
+{
+    float4 pos : SV_Position;
+    float2 uv : TEXCOORD0;
+};
+
+VSOut VSMain(uint vid : SV_VertexID)
+{
+    float2 uv = float2((vid << 1) & 2, vid & 2);
+    VSOut o;
+    o.pos = float4(uv * float2(2, -2) + float2(-1, 1), 0, 1);
+    o.uv = uv;
+    return o;
+}
+
+float4 PSMain(VSOut i) : SV_Target
+{
+    return UI.Sample(Sampler, i.uv);
+}
+)";

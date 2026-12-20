@@ -134,6 +134,31 @@ float SampleCache(float3 dir, out float3 color)
     return smoothstep(0.0f, 0.3f, geo.y);
 }
 
+// Geo-only weight query for CacheCoverage (avoids sampling CacheColor)
+float SampleCacheWeight(float3 dir)
+{
+    if (CacheEnabled == 0)
+        return 0.0f;
+
+    float2 geo = CacheGeo.SampleLevel(BilinearClampSampler, dir, 0.0f);
+
+    if (geo.y < 0.01f)
+        return 0.0f;
+
+    return smoothstep(0.0f, 0.3f, geo.y);
+}
+
+float SampleCacheTinted(float3 sourceRay, out float3 cacheColor)
+{
+    float3 worldDir = normalize(sourceRay.x * CameraRight.xyz + sourceRay.y * CameraUp.xyz + sourceRay.z * CameraForward.xyz);
+    float cacheWeight = SampleCache(worldDir, cacheColor);
+
+    if (EdgeMode == 0)
+        cacheColor = lerp(cacheColor, float3(0.0f, 0.3f, 1.0f), 0.3f);
+
+    return cacheWeight;
+}
+
 float3 SourcePoint(float2 uv)
 {
     float3 color;
@@ -270,8 +295,7 @@ float CacheCoverage(float2 beyond, float2 along)
         float3 ray = RayFromUV(beyond + along * (float(i) * 0.5f * DitherWidthPx));
         float3 dir = normalize(ray.x * CameraRight.xyz + ray.y * CameraUp.xyz + ray.z * CameraForward.xyz);
 
-        float3 color;
-        coverage = min(coverage, SampleCache(dir, color));
+        coverage = min(coverage, SampleCacheWeight(dir));
     }
 
     return smoothstep(0.5f, 1.0f, coverage);
@@ -336,16 +360,6 @@ void CSMain(uint3 dispatchThreadID : SV_DispatchThreadID)
     float2 src;
     bool valid = ProjectRay(sourceRay, src);
 
-    // World direction of the pixel that we want, for the direction cache
-    float3 worldDir = normalize(sourceRay.x * CameraRight.xyz + sourceRay.y * CameraUp.xyz + sourceRay.z * CameraForward.xyz);
-
-    float3 cacheColor;
-    float cacheWeight = SampleCache(worldDir, cacheColor);
-
-    // Tint cache fills in debug mode
-    if (EdgeMode == 0)
-        cacheColor = lerp(cacheColor, blue, 0.3f);
-
     // Dithering and noise blend the reprojection into the unprojected image around the edges
     bool modeWithBackground = EdgeMode == 2 || EdgeMode == 3;
 
@@ -354,6 +368,8 @@ void CSMain(uint3 dispatchThreadID : SV_DispatchThreadID)
     if (!valid)
     {
         // Behind the rendered camera
+        float3 cacheColor;
+        float cacheWeight = SampleCacheTinted(sourceRay, cacheColor);
         reprojectedGame = lerp(EdgeMode == 0 ? green : reprojectedGame, cacheColor, cacheWeight);
     }
     else if (all(src >= 0.0f) && all(src <= 1.0f))
@@ -421,12 +437,16 @@ void CSMain(uint3 dispatchThreadID : SV_DispatchThreadID)
                     fill = hudless;
             }
 
+            float3 cacheColor;
+            float cacheWeight = SampleCacheTinted(sourceRay, cacheColor);
             reprojectedGame = lerp(fill, cacheColor, cacheWeight);
         }
     }
     else
     {
         // Outside the rendered frame
+        float3 cacheColor;
+        float cacheWeight = SampleCacheTinted(sourceRay, cacheColor);
         reprojectedGame = lerp(EdgeFill(src, hudless), cacheColor, cacheWeight);
     }
 

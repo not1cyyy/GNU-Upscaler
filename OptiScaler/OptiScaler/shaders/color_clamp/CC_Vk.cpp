@@ -74,7 +74,8 @@ bool ColorClamp_Vk::NeedsClamp(VkFormat InFormat)
     }
 }
 
-bool ColorClamp_Vk::Dispatch(VkCommandBuffer InCmdList, VkImageView InResourceView)
+bool ColorClamp_Vk::Dispatch(VkCommandBuffer InCmdList, VkImageView InResourceView, uint32_t dispatchWidth,
+                             uint32_t dispatchHeight)
 {
     if (!_init || InCmdList == VK_NULL_HANDLE || InResourceView == VK_NULL_HANDLE ||
         _intermediateImageView == VK_NULL_HANDLE)
@@ -99,8 +100,10 @@ bool ColorClamp_Vk::Dispatch(VkCommandBuffer InCmdList, VkImageView InResourceVi
     vkCmdBindDescriptorSets(InCmdList, VK_PIPELINE_BIND_POINT_COMPUTE, _pipelineLayout, 0, 1, &descriptorSet, 0,
                             nullptr);
 
-    vkCmdDispatch(InCmdList, (_width + InNumThreadsX - 1) / InNumThreadsX,
-                  (_height + InNumThreadsY - 1) / InNumThreadsY, 1);
+    const uint32_t targetW = (dispatchWidth > 0 && dispatchWidth < _width) ? dispatchWidth : _width;
+    const uint32_t targetH = (dispatchHeight > 0 && dispatchHeight < _height) ? dispatchHeight : _height;
+    vkCmdDispatch(InCmdList, (targetW + InNumThreadsX - 1) / InNumThreadsX,
+                  (targetH + InNumThreadsY - 1) / InNumThreadsY, 1);
 
     return true;
 }

@@ -6,6 +6,7 @@
 #include "nvsdk_ngx_vk.h"
 #include <fsr4/FSR4DriverProviderVk.h>
 #include <fsr4/FSR4Models.h>
+#include <fsr4/FSR4PipelineLayouts.h>
 #include <misc/DeferredRelease.h>
 
 static inline uint32_t ffxApiGetSurfaceFormatVKLocal(VkFormat fmt)
@@ -188,7 +189,8 @@ FFXFeatureVk::FFXFeatureVk(unsigned int InHandleId, NVSDK_NGX_Parameter* InParam
         _moduleLoaded = true;
 }
 
-NVSDK_NGX_Resource_VK* FFXFeatureVk::ClampColorInput(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Resource_VK* InColor)
+NVSDK_NGX_Resource_VK* FFXFeatureVk::ClampColorInput(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Resource_VK* InColor,
+                                                     uint32_t width, uint32_t height)
 {
     if (InColor == nullptr || Version().major < 4)
         return InColor;
@@ -199,8 +201,16 @@ NVSDK_NGX_Resource_VK* FFXFeatureVk::ClampColorInput(VkCommandBuffer InCmdBuffer
         return InColor;
 
     // Only FP8 is known to handle +Inf, an unknown model gets the clamp too
-    if (_ffx != nullptr && FSR4Models::ActiveModel(_ffx->dll) == FSR4Model::FP8)
-        return InColor;
+    if (_ffx != nullptr)
+    {
+        if (_cachedFp8Module != _ffx->dll)
+        {
+            _cachedFp8Module = _ffx->dll;
+            _isFp8Model = (FSR4Models::ActiveModel(_ffx->dll) == FSR4Model::FP8);
+        }
+        if (_isFp8Model)
+            return InColor;
+    }
 
     if (_colorClamp == nullptr)
         _colorClamp = std::make_unique<ColorClamp_Vk>("ColorClamp", Device, PhysicalDevice);
@@ -210,7 +220,7 @@ NVSDK_NGX_Resource_VK* FFXFeatureVk::ClampColorInput(VkCommandBuffer InCmdBuffer
 
     _colorClamp->SetImageLayout(InCmdBuffer, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
 
-    if (!_colorClamp->Dispatch(InCmdBuffer, info.ImageView))
+    if (!_colorClamp->Dispatch(InCmdBuffer, info.ImageView, width, height))
         return InColor;
 
     _colorClamp->SetImageLayout(InCmdBuffer, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
@@ -416,8 +426,8 @@ bool FFXFeatureVk::EvaluateInternal(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Param
 
     GetRenderResolution(InParameters, &params.renderSize.width, &params.renderSize.height);
 
-    const bool contextFull =
-        _modelPipelineLayouts != 0 && _pipelineLayouts + _modelPipelineLayouts > MaxPipelineLayouts;
+    const bool contextFull = !FSR4PipelineLayouts::IsHooked() && _modelPipelineLayouts != 0 &&
+                             _pipelineLayouts + _modelPipelineLayouts > MaxPipelineLayouts;
 
     if (contextFull && !ReplaceContext(InParameters))
     {
@@ -433,7 +443,7 @@ bool FFXFeatureVk::EvaluateInternal(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Param
 
     NVSDK_NGX_Resource_VK* paramColor = nullptr;
     InParameters->Get(NVSDK_NGX_Parameter_Color, (void**) &paramColor);
-    paramColor = ClampColorInput(InCmdBuffer, paramColor);
+    paramColor = ClampColorInput(InCmdBuffer, paramColor, params.renderSize.width, params.renderSize.height);
 
     if (paramColor)
     {
@@ -595,7 +605,7 @@ bool FFXFeatureVk::EvaluateInternal(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Param
                     {
                         auto reactiveDesc = ffxApiGetImageResourceDescriptionVKLocal(paramReactiveMask2);
                         reactiveDesc.usage = FFX_API_RESOURCE_USAGE_READ_ONLY;
-                        reactiveDesc.format = FFX_API_SURFACE_FORMAT_R16G16B16A16_FLOAT;
+                        reactiveDesc.format = FFX_API_SURFACE_FORMAT_R16_FLOAT;
                         params.reactive =
                             ffxApiGetResourceVK(Bias->GetImage(), reactiveDesc, FFX_API_RESOURCE_STATE_COMPUTE_READ);
                     }
@@ -730,37 +740,66 @@ bool FFXFeatureVk::EvaluateInternal(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Param
         ResolveTypelessFormats(params);
 
     // Log what the driver provided FSR 4 gets, only when it changes
-    if (_ffx == FSR4DriverProviderVk::Module())
+    if (_ffx == FSR4DriverProviderVk::Module() && spdlog::should_log(spdlog::level::info))
     {
-        auto describe = [](const char* name, NVSDK_NGX_Resource_VK* vkRes, const FfxApiResource& res)
+        auto makeResKey = [](NVSDK_NGX_Resource_VK* vkRes, const FfxApiResource& res) -> Fsr4ResourceKey
         {
+            Fsr4ResourceKey k {};
             if (res.resource == nullptr)
-                return std::format("{}: none", name);
-
-            if (vkRes == nullptr)
+                return k;
+            k.present = true;
+            k.width = res.description.width;
+            k.height = res.description.height;
+            k.ffxFormat = res.description.format;
+            k.usage = res.description.usage;
+            if (vkRes != nullptr)
             {
-                return std::format("{}: {}x{} ffx: {} usage: {:X}", name, res.description.width,
-                                   res.description.height, res.description.format, res.description.usage);
+                k.hasVkRes = true;
+                k.vkFormat = (int) vkRes->Resource.ImageViewInfo.Format;
             }
-
-            return std::format("{}: {}x{} vk: {} ffx: {} usage: {:X}", name, res.description.width,
-                               res.description.height, (int) vkRes->Resource.ImageViewInfo.Format,
-                               res.description.format, res.description.usage);
+            return k;
         };
 
         auto activeModel = FSR4Models::ActiveModel(FSR4DriverProviderVk::Module()->dll);
 
-        // preExposure is left out of the comparison as it can change every frame
-        auto inputs = std::format(
-            "model: {}, flags: {:X}, dispatch flags: {:X}\n  {}\n  {}\n  {}\n  {}\n  {}",
-            activeModel ? FSR4Models::Name(*activeModel) : "None", _contextDesc.flags, params.flags,
-            describe("color", paramColor, params.color), describe("depth", paramDepth, params.depth),
-            describe("mv", paramVelocity, params.motionVectors), describe("exposure", paramExp, params.exposure),
-            describe("output", paramOutput, params.output));
+        Fsr4InputsKey key {};
+        key.activeModel = activeModel ? static_cast<int>(*activeModel) : -1;
+        key.contextFlags = _contextDesc.flags;
+        key.dispatchFlags = params.flags;
+        key.res[0] = makeResKey(paramColor, params.color);
+        key.res[1] = makeResKey(paramDepth, params.depth);
+        key.res[2] = makeResKey(paramVelocity, params.motionVectors);
+        key.res[3] = makeResKey(paramExp, params.exposure);
+        key.res[4] = makeResKey(paramOutput, params.output);
+        key.valid = true;
 
-        if (inputs != _lastFsr4Inputs)
+        if (key != _lastFsr4InputsKey)
         {
-            _lastFsr4Inputs = inputs;
+            _lastFsr4InputsKey = key;
+
+            auto describe = [](const char* name, NVSDK_NGX_Resource_VK* vkRes, const FfxApiResource& res)
+            {
+                if (res.resource == nullptr)
+                    return std::format("{}: none", name);
+
+                if (vkRes == nullptr)
+                {
+                    return std::format("{}: {}x{} ffx: {} usage: {:X}", name, res.description.width,
+                                       res.description.height, res.description.format, res.description.usage);
+                }
+
+                return std::format("{}: {}x{} vk: {} ffx: {} usage: {:X}", name, res.description.width,
+                                   res.description.height, (int) vkRes->Resource.ImageViewInfo.Format,
+                                   res.description.format, res.description.usage);
+            };
+
+            auto inputs = std::format(
+                "model: {}, flags: {:X}, dispatch flags: {:X}\n  {}\n  {}\n  {}\n  {}\n  {}",
+                activeModel ? FSR4Models::Name(*activeModel) : "None", _contextDesc.flags, params.flags,
+                describe("color", paramColor, params.color), describe("depth", paramDepth, params.depth),
+                describe("mv", paramVelocity, params.motionVectors), describe("exposure", paramExp, params.exposure),
+                describe("output", paramOutput, params.output));
+
             LOG_INFO("FSR 4 inputs, preExposure: {}, {}", params.preExposure, inputs);
         }
     }

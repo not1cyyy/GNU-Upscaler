@@ -202,18 +202,22 @@ void Reproject_Dx12::ReleaseCacheResources()
     _cacheValid = false;
 }
 
+static inline void AddTransitionBarrier(D3D12_RESOURCE_BARRIER* barriers, UINT& count, ID3D12Resource* resource,
+                                        D3D12_RESOURCE_STATES beforeState, D3D12_RESOURCE_STATES afterState)
+{
+    if (resource == nullptr || beforeState == afterState)
+        return;
+
+    barriers[count++] = CD3DX12_RESOURCE_BARRIER::Transition(resource, beforeState, afterState);
+}
+
 void Reproject_Dx12::ResourceBarrier(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* resource,
                                      D3D12_RESOURCE_STATES beforeState, D3D12_RESOURCE_STATES afterState)
 {
     if (beforeState == afterState)
         return;
 
-    D3D12_RESOURCE_BARRIER barrier = {};
-    barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-    barrier.Transition.pResource = resource;
-    barrier.Transition.StateBefore = beforeState;
-    barrier.Transition.StateAfter = afterState;
-    barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    D3D12_RESOURCE_BARRIER barrier = CD3DX12_RESOURCE_BARRIER::Transition(resource, beforeState, afterState);
     cmdList->ResourceBarrier(1, &barrier);
 }
 
@@ -404,7 +408,7 @@ bool Reproject_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ReprojectionPa
                               ID3D12Resource* fakePresent, D3D12_RESOURCE_STATES fakePresentState,
                               ID3D12Resource* hudless, D3D12_RESOURCE_STATES hudlessState, ID3D12Resource* depth,
                               D3D12_RESOURCE_STATES depthState, ID3D12Resource* velocity,
-                              D3D12_RESOURCE_STATES velocityState)
+                              D3D12_RESOURCE_STATES velocityState, bool leaveRealPresentAsCopyDest)
 {
     if (!_init || !_device || !realPresent || !hudless || !cmdList || !depth)
         return false;
@@ -537,37 +541,71 @@ bool Reproject_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ReprojectionPa
         PlanRecorded(plan);
 
         ResourceBarrier(cmdList, depth, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, depthState);
+        D3D12_RESOURCE_BARRIER failBarriers[2] {};
+        UINT failCount = 0;
         if (bindVelocity)
-            ResourceBarrier(cmdList, velocity, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, velocityState);
-        ResourceBarrier(cmdList, _depthMask, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            AddTransitionBarrier(failBarriers, failCount, velocity, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                 velocityState);
+        AddTransitionBarrier(failBarriers, failCount, _depthMask, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                             D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        if (failCount > 0)
+            cmdList->ResourceBarrier(failCount, failBarriers);
         return false;
     }
 
     const bool needPresentCopy = params.ScreenWidth < presentDesc.Width || params.ScreenHeight < presentDesc.Height;
     if (needPresentCopy)
     {
-        ResourceBarrier(cmdList, currentBuffer, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
-        ResourceBarrier(cmdList, realPresent, realPresentState, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        D3D12_RESOURCE_BARRIER copyPre[2] {};
+        UINT copyPreCount = 0;
+        AddTransitionBarrier(copyPre, copyPreCount, currentBuffer, D3D12_RESOURCE_STATE_COPY_SOURCE,
+                             D3D12_RESOURCE_STATE_COPY_DEST);
+        AddTransitionBarrier(copyPre, copyPreCount, realPresent, realPresentState, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        if (copyPreCount > 0)
+            cmdList->ResourceBarrier(copyPreCount, copyPre);
+
         cmdList->CopyResource(currentBuffer, realPresent);
-        ResourceBarrier(cmdList, realPresent, D3D12_RESOURCE_STATE_COPY_SOURCE,
-                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-        ResourceBarrier(cmdList, currentBuffer, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+
+        D3D12_RESOURCE_BARRIER preBarriers[6] {};
+        UINT preCount = 0;
+        AddTransitionBarrier(preBarriers, preCount, realPresent, D3D12_RESOURCE_STATE_COPY_SOURCE,
+                             D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        AddTransitionBarrier(preBarriers, preCount, currentBuffer, D3D12_RESOURCE_STATE_COPY_DEST,
+                             D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        if (fakePresent)
+            AddTransitionBarrier(preBarriers, preCount, fakePresent, fakePresentState,
+                                 D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        AddTransitionBarrier(preBarriers, preCount, hudless, hudlessState,
+                             D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        AddTransitionBarrier(preBarriers, preCount, depth, depthState,
+                             D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        if (bindVelocity)
+            AddTransitionBarrier(preBarriers, preCount, velocity, velocityState,
+                                 D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        if (preCount > 0)
+            cmdList->ResourceBarrier(preCount, preBarriers);
     }
     else
     {
-        ResourceBarrier(cmdList, realPresent, realPresentState, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-        ResourceBarrier(cmdList, currentBuffer, D3D12_RESOURCE_STATE_COPY_SOURCE,
-                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        D3D12_RESOURCE_BARRIER preBarriers[6] {};
+        UINT preCount = 0;
+        AddTransitionBarrier(preBarriers, preCount, realPresent, realPresentState,
+                             D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        AddTransitionBarrier(preBarriers, preCount, currentBuffer, D3D12_RESOURCE_STATE_COPY_SOURCE,
+                             D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        if (fakePresent)
+            AddTransitionBarrier(preBarriers, preCount, fakePresent, fakePresentState,
+                                 D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        AddTransitionBarrier(preBarriers, preCount, hudless, hudlessState,
+                             D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        AddTransitionBarrier(preBarriers, preCount, depth, depthState,
+                             D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        if (bindVelocity)
+            AddTransitionBarrier(preBarriers, preCount, velocity, velocityState,
+                                 D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        if (preCount > 0)
+            cmdList->ResourceBarrier(preCount, preBarriers);
     }
-
-    // Make sure inputs are in D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
-    if (fakePresent)
-        ResourceBarrier(cmdList, fakePresent, fakePresentState, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    ResourceBarrier(cmdList, hudless, hudlessState, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    ResourceBarrier(cmdList, depth, depthState, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    if (bindVelocity)
-        ResourceBarrier(cmdList, velocity, velocityState, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
 
     // Create views
 
@@ -699,20 +737,28 @@ bool Reproject_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ReprojectionPa
     // Direction cache update, once per rendered frame
     if (plan.cacheUpdate)
     {
-        ResourceBarrier(cmdList, _cacheColor[plan.newestCache], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        ResourceBarrier(cmdList, _cacheGeo[plan.newestCache], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        D3D12_RESOURCE_BARRIER cachePre[2] = {
+            CD3DX12_RESOURCE_BARRIER::Transition(_cacheColor[plan.newestCache],
+                                                 D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+            CD3DX12_RESOURCE_BARRIER::Transition(_cacheGeo[plan.newestCache],
+                                                 D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+        };
+        cmdList->ResourceBarrier(2, cachePre);
 
         UINT cacheDispatchSize = (params.CacheSize + 7) / 8;
 
         cmdList->SetPipelineState(_cachePipeline);
         cmdList->Dispatch(cacheDispatchSize, cacheDispatchSize, 6);
 
-        ResourceBarrier(cmdList, _cacheColor[plan.newestCache], D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-        ResourceBarrier(cmdList, _cacheGeo[plan.newestCache], D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        D3D12_RESOURCE_BARRIER cachePost[2] = {
+            CD3DX12_RESOURCE_BARRIER::Transition(_cacheColor[plan.newestCache], D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                                 D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+            CD3DX12_RESOURCE_BARRIER::Transition(_cacheGeo[plan.newestCache], D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                                 D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+        };
+        cmdList->ResourceBarrier(2, cachePost);
     }
 
     PlanRecorded(plan);
@@ -731,16 +777,25 @@ bool Reproject_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ReprojectionPa
 
     cmdList->Dispatch(dispatchWidth, dispatchHeight, 1);
 
+    D3D12_RESOURCE_BARRIER postBarriers[7] {};
+    UINT postCount = 0;
     if (fakePresent)
-        ResourceBarrier(cmdList, fakePresent, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, fakePresentState);
-    ResourceBarrier(cmdList, realPresent, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, realPresentState);
-    ResourceBarrier(cmdList, hudless, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, hudlessState);
-    ResourceBarrier(cmdList, depth, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, depthState);
+        AddTransitionBarrier(postBarriers, postCount, fakePresent, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                             fakePresentState);
+    AddTransitionBarrier(postBarriers, postCount, realPresent, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                         leaveRealPresentAsCopyDest ? D3D12_RESOURCE_STATE_COPY_DEST : realPresentState);
+    AddTransitionBarrier(postBarriers, postCount, hudless, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                         hudlessState);
+    AddTransitionBarrier(postBarriers, postCount, depth, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, depthState);
     if (bindVelocity)
-        ResourceBarrier(cmdList, velocity, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, velocityState);
-    ResourceBarrier(cmdList, currentBuffer, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
-    ResourceBarrier(cmdList, _depthMask, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        AddTransitionBarrier(postBarriers, postCount, velocity, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                             velocityState);
+    AddTransitionBarrier(postBarriers, postCount, currentBuffer, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                         D3D12_RESOURCE_STATE_COPY_SOURCE);
+    AddTransitionBarrier(postBarriers, postCount, _depthMask, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                         D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    if (postCount > 0)
+        cmdList->ResourceBarrier(postCount, postBarriers);
 
     return true;
 }
@@ -752,13 +807,6 @@ bool Reproject_Dx12::Dispatch(IDXGISwapChain3* sc, ID3D12GraphicsCommandList* cm
 {
     if (!_init || !sc)
         return false;
-
-    DXGI_SWAP_CHAIN_DESC scDesc {};
-    if (sc->GetDesc(&scDesc) != S_OK)
-    {
-        LOG_WARN("Can't get swapchain desc!");
-        return false;
-    }
 
     // Get SwapChain Buffer
     ComPtr<ID3D12Resource> scBuffer;
@@ -772,14 +820,12 @@ bool Reproject_Dx12::Dispatch(IDXGISwapChain3* sc, ID3D12GraphicsCommandList* cm
     auto present = scBuffer.Get();
     auto presentState = D3D12_RESOURCE_STATE_PRESENT;
     auto result = Dispatch(cmdList, params, present, presentState, nullptr, D3D12_RESOURCE_STATE_COMMON, hudless,
-                           hudlessState, depth, depthState, velocity, velocityState);
+                           hudlessState, depth, depthState, velocity, velocityState, true);
 
     if (result)
     {
-        // Already in D3D12_RESOURCE_STATE_COPY_SOURCE
+        // currentBuffer is in COPY_SOURCE and present is already in COPY_DEST
         auto currentBuffer = GetCurrentBuffer();
-
-        ResourceBarrier(cmdList, present, presentState, D3D12_RESOURCE_STATE_COPY_DEST);
 
         cmdList->CopyResource(present, currentBuffer);
 

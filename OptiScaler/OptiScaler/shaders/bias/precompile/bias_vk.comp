@@ -11,7 +11,7 @@ layout(std140, set = 0, binding = 0) uniform Params
 };
 
 layout(set = 0, binding = 1) uniform texture2D Source;
-layout(set = 0, binding = 2, rgba16f) uniform writeonly image2D Dest;
+layout(set = 0, binding = 2, r16f) uniform writeonly image2D Dest;
 
 void main()
 {
@@ -21,5 +21,5 @@ void main()
 
     vec4 src = texelFetch(Source, ivec2(pos), 0);
     src.r *= Bias;
-    imageStore(Dest, ivec2(pos), src);
+    imageStore(Dest, ivec2(pos), vec4(src.r, 0.0, 0.0, 0.0));
 }

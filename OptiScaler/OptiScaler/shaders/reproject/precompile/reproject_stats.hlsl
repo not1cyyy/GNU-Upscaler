@@ -182,6 +182,11 @@ void CSMain(uint groupIndex : SV_GroupIndex)
     const bool knownScale = CameraNear > 0.0f && PrevViewMove.w > 0.0f;
     const float binsPerDecade = STATS_BINS / (LOG_SCALE_MAX - LOG_SCALE_MIN);
 
+    uint localCounters[STATS_COUNTERS];
+    [unroll]
+    for (uint ci = 0; ci < STATS_COUNTERS; ++ci)
+        localCounters[ci] = 0u;
+
     [loop]
     for (uint s = groupIndex; s < GRID_X * GRID_Y; s += THREADS)
     {
@@ -228,28 +233,28 @@ void CSMain(uint groupIndex : SV_GroupIndex)
             // Without the camera movement a circling camera can't be told apart from a 3rd person character
             if (knownScale)
             {
-                InterlockedAdd(Counters[CENTER_SAMPLES], 1);
+                localCounters[CENTER_SAMPLES]++;
 
                 if (viewZ > 0.5f * OrbitPivotDepth && viewZ < 1.3f * OrbitPivotDepth)
-                    InterlockedAdd(Counters[CENTER_AT_PIVOT], 1);
+                    localCounters[CENTER_AT_PIVOT]++;
 
                 if (expectedLen >= MIN_EXPECTED_PX)
                 {
-                    InterlockedAdd(Counters[CENTER_VALID], 1);
+                    localCounters[CENTER_VALID]++;
 
                     if (measuredLen < 0.25f * expectedLen)
-                        InterlockedAdd(Counters[CENTER_LOCKED], 1);
+                        localCounters[CENTER_LOCKED]++;
                 }
             }
         }
         else if (max(expectedLen, length(rotationPx)) >= MIN_EXPECTED_PX)
         {
-            InterlockedAdd(Counters[OUTER_VALID], 1);
+            localCounters[OUTER_VALID]++;
 
             // The rotation alone explains the far away samples and those of a camera that only turns, with a wrong
             // parallax scale the movement would explain neither
             if (Matches(measuredPx, expectedPx) || Matches(measuredPx, rotationPx))
-                InterlockedAdd(Counters[OUTER_MATCH], 1);
+                localCounters[OUTER_MATCH]++;
 
             // Right and up only affect the rotation, each axis on its own and only by direction,
             // the motion vectors' scale can differ between them
@@ -265,10 +270,10 @@ void CSMain(uint groupIndex : SV_GroupIndex)
                 if (abs(rotationPx[a]) >= MIN_EXPECTED_PX && abs(movePx[a]) < 0.5f * abs(rotationPx[a]) &&
                     abs(rotationOnlyPx[a]) >= 1.0f)
                 {
-                    InterlockedAdd(Counters[OUTER_X_VALID + 2 * a], 1);
+                    localCounters[OUTER_X_VALID + 2 * a]++;
 
                     if (rotationOnlyPx[a] * rotationPx[a] < 0.0f)
-                        InterlockedAdd(Counters[OUTER_X_OPPOSITE + 2 * a], 1);
+                        localCounters[OUTER_X_OPPOSITE + 2 * a]++;
                 }
             }
         }
@@ -300,15 +305,22 @@ void CSMain(uint groupIndex : SV_GroupIndex)
 
         if (k < 0.0f)
         {
-            InterlockedAdd(Counters[MOVE_AGAINST], 1);
+            localCounters[MOVE_AGAINST]++;
             continue;
         }
 
-        InterlockedAdd(Counters[MOVE_ALONG], 1);
+        localCounters[MOVE_ALONG]++;
 
         int bin = int(floor((-log10(k) - LOG_SCALE_MIN) * binsPerDecade));
         if (bin >= 0 && bin < STATS_BINS)
             InterlockedAdd(Histogram[bin], 1);
+    }
+
+    [unroll]
+    for (uint ck = 0; ck < STATS_COUNTERS; ++ck)
+    {
+        if (localCounters[ck] > 0u)
+            InterlockedAdd(Counters[ck], localCounters[ck]);
     }
 
     GroupMemoryBarrierWithGroupSync();

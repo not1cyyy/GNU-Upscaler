@@ -120,6 +120,13 @@ class FrameDescriptorHeap
         if (constantBuffer != nullptr && constantBuffer->GetDesc().Width >= size)
             return constantBuffer;
 
+        if (constantBuffer != nullptr && constantBufferMapped != nullptr)
+        {
+            constantBuffer->Unmap(0, nullptr);
+            constantBufferMapped = nullptr;
+        }
+        constantBufferSize = 0;
+        constantBufferCbvHandle = {};
         DeferredRelease::Release(constantBuffer);
 
         auto desc = CD3DX12_RESOURCE_DESC::Buffer(size);
@@ -131,6 +138,12 @@ class FrameDescriptorHeap
         {
             constantBuffer = nullptr;
         }
+        else
+        {
+            CD3DX12_RANGE readRange(0, 0);
+            if (FAILED(constantBuffer->Map(0, &readRange, reinterpret_cast<void**>(&constantBufferMapped))))
+                constantBufferMapped = nullptr;
+        }
 
         return constantBuffer;
     }
@@ -138,8 +151,19 @@ class FrameDescriptorHeap
     ID3D12DescriptorHeap* GetHeapCSU() { return heapCSU; }
     ID3D12DescriptorHeap* GetHeapRtv() { return heapRtv; }
 
+    UINT8* constantBufferMapped = nullptr;
+    UINT64 constantBufferSize = 0;
+    D3D12_CPU_DESCRIPTOR_HANDLE constantBufferCbvHandle {};
+
     void ReleaseHeaps()
     {
+        if (constantBuffer != nullptr && constantBufferMapped != nullptr)
+        {
+            constantBuffer->Unmap(0, nullptr);
+            constantBufferMapped = nullptr;
+        }
+        constantBufferSize = 0;
+        constantBufferCbvHandle = {};
         // Command lists in flight can still reference these
         DeferredRelease::Release(heapCSU);
         DeferredRelease::Release(heapRtv);
@@ -187,10 +211,26 @@ bool CreateConstantsBuffer(ID3D12Device* device, FrameDescriptorHeap& heap, cons
                            D3D12_CPU_DESCRIPTOR_HANDLE destDescriptor)
 {
     constexpr UINT alignTo = D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT - 1;
-    auto constantBuffer = heap.GetConstantBuffer(device, (sizeof(constants) + alignTo) & ~alignTo);
+    const UINT alignedSize = (sizeof(constants) + alignTo) & ~alignTo;
+    auto constantBuffer = heap.GetConstantBuffer(device, alignedSize);
 
     if (constantBuffer == nullptr)
         return false;
 
-    return CreateConstantsBuffer(device, constantBuffer, constants, destDescriptor);
+    if (heap.constantBufferMapped == nullptr)
+        return CreateConstantsBuffer(device, constantBuffer, constants, destDescriptor);
+
+    memcpy(heap.constantBufferMapped, &constants, sizeof(constants));
+
+    if (heap.constantBufferCbvHandle.ptr != destDescriptor.ptr || heap.constantBufferSize != alignedSize)
+    {
+        D3D12_CONSTANT_BUFFER_VIEW_DESC cbvDesc = {};
+        cbvDesc.BufferLocation = constantBuffer->GetGPUVirtualAddress();
+        cbvDesc.SizeInBytes = alignedSize;
+        device->CreateConstantBufferView(&cbvDesc, destDescriptor);
+        heap.constantBufferCbvHandle = destDescriptor;
+        heap.constantBufferSize = alignedSize;
+    }
+
+    return true;
 }

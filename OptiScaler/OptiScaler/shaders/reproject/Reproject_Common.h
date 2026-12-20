@@ -139,6 +139,31 @@ float SampleCache(float3 dir, out float3 color)
     return smoothstep(0.0f, 0.3f, geo.y);
 }
 
+// Geo-only weight query for CacheCoverage (avoids sampling CacheColor)
+float SampleCacheWeight(float3 dir)
+{
+    if (CacheEnabled == 0)
+        return 0.0f;
+
+    float2 geo = CacheGeo.SampleLevel(BilinearClampSampler, dir, 0.0f);
+
+    if (geo.y < 0.01f)
+        return 0.0f;
+
+    return smoothstep(0.0f, 0.3f, geo.y);
+}
+
+float SampleCacheTinted(float3 sourceRay, out float3 cacheColor)
+{
+    float3 worldDir = normalize(sourceRay.x * CameraRight.xyz + sourceRay.y * CameraUp.xyz + sourceRay.z * CameraForward.xyz);
+    float cacheWeight = SampleCache(worldDir, cacheColor);
+
+    if (EdgeMode == 0)
+        cacheColor = lerp(cacheColor, float3(0.0f, 0.3f, 1.0f), 0.3f);
+
+    return cacheWeight;
+}
+
 float3 SourcePoint(float2 uv)
 {
     float3 color;
@@ -275,8 +300,7 @@ float CacheCoverage(float2 beyond, float2 along)
         float3 ray = RayFromUV(beyond + along * (float(i) * 0.5f * DitherWidthPx));
         float3 dir = normalize(ray.x * CameraRight.xyz + ray.y * CameraUp.xyz + ray.z * CameraForward.xyz);
 
-        float3 color;
-        coverage = min(coverage, SampleCache(dir, color));
+        coverage = min(coverage, SampleCacheWeight(dir));
     }
 
     return smoothstep(0.5f, 1.0f, coverage);
@@ -341,16 +365,6 @@ void CSMain(uint3 dispatchThreadID : SV_DispatchThreadID)
     float2 src;
     bool valid = ProjectRay(sourceRay, src);
 
-    // World direction of the pixel that we want, for the direction cache
-    float3 worldDir = normalize(sourceRay.x * CameraRight.xyz + sourceRay.y * CameraUp.xyz + sourceRay.z * CameraForward.xyz);
-
-    float3 cacheColor;
-    float cacheWeight = SampleCache(worldDir, cacheColor);
-
-    // Tint cache fills in debug mode
-    if (EdgeMode == 0)
-        cacheColor = lerp(cacheColor, blue, 0.3f);
-
     // Dithering and noise blend the reprojection into the unprojected image around the edges
     bool modeWithBackground = EdgeMode == 2 || EdgeMode == 3;
 
@@ -359,6 +373,8 @@ void CSMain(uint3 dispatchThreadID : SV_DispatchThreadID)
     if (!valid)
     {
         // Behind the rendered camera
+        float3 cacheColor;
+        float cacheWeight = SampleCacheTinted(sourceRay, cacheColor);
         reprojectedGame = lerp(EdgeMode == 0 ? green : reprojectedGame, cacheColor, cacheWeight);
     }
     else if (all(src >= 0.0f) && all(src <= 1.0f))
@@ -426,12 +442,16 @@ void CSMain(uint3 dispatchThreadID : SV_DispatchThreadID)
                     fill = hudless;
             }
 
+            float3 cacheColor;
+            float cacheWeight = SampleCacheTinted(sourceRay, cacheColor);
             reprojectedGame = lerp(fill, cacheColor, cacheWeight);
         }
     }
     else
     {
         // Outside the rendered frame
+        float3 cacheColor;
+        float cacheWeight = SampleCacheTinted(sourceRay, cacheColor);
         reprojectedGame = lerp(EdgeFill(src, hudless), cacheColor, cacheWeight);
     }
 
@@ -665,10 +685,49 @@ void CSMain(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : 
         return;
     }
 
+    int radius = int(CutoffExpandPx);
+
+    if (radius <= 8)
+    {
+        int r = clamp(radius, 0, 8);
+        int tileW = 16 + 2 * r;
+        int rowY = int(groupID.y * 16 + groupThreadID.y);
+        int baseX = int(groupID.x * 16) - r;
+        int sy = clamp(rowY, 0, int(DepthHeight) - 1);
+
+        int lx0 = int(groupThreadID.x);
+        int sx0 = clamp(baseX + lx0, 0, maxX);
+        float d0 = Depth.Load(int3(sx0, sy, 0));
+        s_RowMask[groupThreadID.y][lx0] = (InvertedDepth ? (d0 > DepthCutoff) : (d0 < DepthCutoff)) ? 1u : 0u;
+
+        int lx1 = lx0 + 16;
+        if (lx1 < tileW)
+        {
+            int sx1 = clamp(baseX + lx1, 0, maxX);
+            float d1 = Depth.Load(int3(sx1, sy, 0));
+            s_RowMask[groupThreadID.y][lx1] = (InvertedDepth ? (d1 > DepthCutoff) : (d1 < DepthCutoff)) ? 1u : 0u;
+        }
+
+        GroupMemoryBarrierWithGroupSync();
+
+        if (pixelCoord.x >= int(DepthWidth) || pixelCoord.y >= int(DepthHeight))
+            return;
+
+        uint hit = 0u;
+        for (int dx = -r; dx <= r; ++dx)
+            hit |= s_RowMask[groupThreadID.y][lx0 + r + dx];
+
+        float mask = hit != 0u ? 1.0f : 0.0f;
+
+        if (r == 0)
+            DepthMaskOut[pixelCoord] = mask;
+        else
+            DepthMaskTempOut[pixelCoord] = mask;
+        return;
+    }
+
     if (pixelCoord.x >= int(DepthWidth) || pixelCoord.y >= int(DepthHeight))
         return;
-
-    int radius = int(CutoffExpandPx);
 
     // Cutout if any depth in the window crosses the cutoff, so only min/max is needed
     float minDepth = 1.0f;
@@ -749,7 +808,11 @@ void CSMain(uint3 dispatchThreadID : SV_DispatchThreadID)
     for (int y = -radius; y <= radius; ++y)
     {
         int sampleY = clamp(pixelCoord.y + y, 0, maxY);
-        mask = max(mask, DepthMaskTemp.Load(int3(pixelCoord.x, sampleY, 0)));
+        if (DepthMaskTemp.Load(int3(pixelCoord.x, sampleY, 0)) > 0.5f)
+        {
+            mask = 1.0f;
+            break;
+        }
     }
 
     DepthMaskOut[pixelCoord] = mask;
@@ -943,8 +1006,7 @@ cbuffer Params : register(b0)
     uint MvHeight;
 
     float OrbitPivotDepth; // distance to the pivot of an orbiting camera in depth units, 0 when there is none
-    uint ThirdPersonProtect;
-    float2 _Pad1;
+    float3 _Pad1;
 };
 
 Texture2D<float3> Hudless : register(t0);
@@ -1017,20 +1079,30 @@ float3 CubeTexelDir(uint3 id)
     return normalize(dir);
 }
 
-bool SamplePrev(float3 dir, out float3 color, out float dist, out float weight)
+bool SamplePrevGeo(float3 dir, out float dist, out float weight)
 {
     float2 geo = PrevCacheGeo.SampleLevel(BilinearClampSampler, dir, 0.0f);
     weight = geo.y;
 
     if (weight < 0.01f)
     {
-        color = 0.0f;
         dist = 0.0f;
         return false;
     }
 
-    color = PrevCacheColor.SampleLevel(BilinearClampSampler, dir, 0.0f) / weight;
     dist = geo.x / weight;
+    return true;
+}
+
+bool SamplePrev(float3 dir, out float3 color, out float dist, out float weight)
+{
+    if (!SamplePrevGeo(dir, dist, weight))
+    {
+        color = 0.0f;
+        return false;
+    }
+
+    color = PrevCacheColor.SampleLevel(BilinearClampSampler, dir, 0.0f) / weight;
     return true;
 }
 
@@ -1077,11 +1149,10 @@ void CSMain(uint3 id : SV_DispatchThreadID)
         return;
     }
 
-    float3 color;
     float dist;
     float weight;
 
-    if (!SamplePrev(dir, color, dist, weight))
+    if (!SamplePrevGeo(dir, dist, weight))
     {
         WriteCache(id, 0.0f, 0.0f, 0.0f);
         return;
@@ -1092,29 +1163,33 @@ void CSMain(uint3 id : SV_DispatchThreadID)
     float t = dist;
     float3 prevDir = dir;
 
-    [unroll]
-    for (int i = 0; i < 3; ++i)
+    if (dot(CameraDelta.xyz, CameraDelta.xyz) >= 1e-10f)
     {
-        prevDir = normalize(dir * t + CameraDelta.xyz);
+        [unroll]
+        for (int i = 0; i < 3; ++i)
+        {
+            prevDir = normalize(dir * t + CameraDelta.xyz);
 
-        if (!SamplePrev(prevDir, color, dist, weight))
+            if (!SamplePrevGeo(prevDir, dist, weight))
+            {
+                WriteCache(id, 0.0f, 0.0f, 0.0f);
+                return;
+            }
+
+            float3 surface = prevDir * dist - CameraDelta.xyz;
+            t = max(dot(surface, dir), CameraNear);
+        }
+
+        // Real parallax is tiny between two frames, a big jump means the distance doesn't match the camera units
+        // Dropping the texel is better than smearing it somewhere it doesn't belong
+        if (dot(prevDir, dir) < 0.996f) // ~5 degrees
         {
             WriteCache(id, 0.0f, 0.0f, 0.0f);
             return;
         }
-
-        float3 surface = prevDir * dist - CameraDelta.xyz;
-        t = max(dot(surface, dir), CameraNear);
     }
 
-    // Real parallax is tiny between two frames, a big jump means the distance doesn't match the camera units
-    // Dropping the texel is better than smearing it somewhere it doesn't belong
-    if (dot(prevDir, dir) < 0.996f) // ~5 degrees
-    {
-        WriteCache(id, 0.0f, 0.0f, 0.0f);
-        return;
-    }
-
+    float3 color = PrevCacheColor.SampleLevel(BilinearClampSampler, prevDir, 0.0f) / weight;
     WriteCache(id, color, t, saturate(weight - CacheDecay));
 }
 )";
@@ -1183,8 +1258,7 @@ cbuffer Params : register(b0)
     uint MvHeight;
 
     float OrbitPivotDepth; // distance to the pivot of an orbiting camera in depth units, 0 when there is none
-    uint ThirdPersonProtect;
-    float2 _Pad1;
+    float3 _Pad1;
 };
 
 Texture2D<float> Depth : register(t2);
@@ -1305,6 +1379,11 @@ void CSMain(uint groupIndex : SV_GroupIndex)
     const bool knownScale = CameraNear > 0.0f && PrevViewMove.w > 0.0f;
     const float binsPerDecade = STATS_BINS / (LOG_SCALE_MAX - LOG_SCALE_MIN);
 
+    uint localCounters[STATS_COUNTERS];
+    [unroll]
+    for (uint ci = 0; ci < STATS_COUNTERS; ++ci)
+        localCounters[ci] = 0u;
+
     [loop]
     for (uint s = groupIndex; s < GRID_X * GRID_Y; s += THREADS)
     {
@@ -1351,28 +1430,28 @@ void CSMain(uint groupIndex : SV_GroupIndex)
             // Without the camera movement a circling camera can't be told apart from a 3rd person character
             if (knownScale)
             {
-                InterlockedAdd(Counters[CENTER_SAMPLES], 1);
+                localCounters[CENTER_SAMPLES]++;
 
                 if (viewZ > 0.5f * OrbitPivotDepth && viewZ < 1.3f * OrbitPivotDepth)
-                    InterlockedAdd(Counters[CENTER_AT_PIVOT], 1);
+                    localCounters[CENTER_AT_PIVOT]++;
 
                 if (expectedLen >= MIN_EXPECTED_PX)
                 {
-                    InterlockedAdd(Counters[CENTER_VALID], 1);
+                    localCounters[CENTER_VALID]++;
 
                     if (measuredLen < 0.25f * expectedLen)
-                        InterlockedAdd(Counters[CENTER_LOCKED], 1);
+                        localCounters[CENTER_LOCKED]++;
                 }
             }
         }
         else if (max(expectedLen, length(rotationPx)) >= MIN_EXPECTED_PX)
         {
-            InterlockedAdd(Counters[OUTER_VALID], 1);
+            localCounters[OUTER_VALID]++;
 
             // The rotation alone explains the far away samples and those of a camera that only turns, with a wrong
             // parallax scale the movement would explain neither
             if (Matches(measuredPx, expectedPx) || Matches(measuredPx, rotationPx))
-                InterlockedAdd(Counters[OUTER_MATCH], 1);
+                localCounters[OUTER_MATCH]++;
 
             // Right and up only affect the rotation, each axis on its own and only by direction,
             // the motion vectors' scale can differ between them
@@ -1388,10 +1467,10 @@ void CSMain(uint groupIndex : SV_GroupIndex)
                 if (abs(rotationPx[a]) >= MIN_EXPECTED_PX && abs(movePx[a]) < 0.5f * abs(rotationPx[a]) &&
                     abs(rotationOnlyPx[a]) >= 1.0f)
                 {
-                    InterlockedAdd(Counters[OUTER_X_VALID + 2 * a], 1);
+                    localCounters[OUTER_X_VALID + 2 * a]++;
 
                     if (rotationOnlyPx[a] * rotationPx[a] < 0.0f)
-                        InterlockedAdd(Counters[OUTER_X_OPPOSITE + 2 * a], 1);
+                        localCounters[OUTER_X_OPPOSITE + 2 * a]++;
                 }
             }
         }
@@ -1423,15 +1502,22 @@ void CSMain(uint groupIndex : SV_GroupIndex)
 
         if (k < 0.0f)
         {
-            InterlockedAdd(Counters[MOVE_AGAINST], 1);
+            localCounters[MOVE_AGAINST]++;
             continue;
         }
 
-        InterlockedAdd(Counters[MOVE_ALONG], 1);
+        localCounters[MOVE_ALONG]++;
 
         int bin = int(floor((-log10(k) - LOG_SCALE_MIN) * binsPerDecade));
         if (bin >= 0 && bin < STATS_BINS)
             InterlockedAdd(Histogram[bin], 1);
+    }
+
+    [unroll]
+    for (uint ck = 0; ck < STATS_COUNTERS; ++ck)
+    {
+        if (localCounters[ck] > 0u)
+            InterlockedAdd(Counters[ck], localCounters[ck]);
     }
 
     GroupMemoryBarrierWithGroupSync();

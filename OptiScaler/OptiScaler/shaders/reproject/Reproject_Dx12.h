@@ -63,7 +63,8 @@ class Reproject_Dx12 : public Shader_Dx12, public Reproject
                   D3D12_RESOURCE_STATES realPresentState, ID3D12Resource* fakePresent,
                   D3D12_RESOURCE_STATES fakePresentState, ID3D12Resource* hudless, D3D12_RESOURCE_STATES hudlessState,
                   ID3D12Resource* depth, D3D12_RESOURCE_STATES depthState, ID3D12Resource* velocity = nullptr,
-                  D3D12_RESOURCE_STATES velocityState = D3D12_RESOURCE_STATE_COMMON);
+                  D3D12_RESOURCE_STATES velocityState = D3D12_RESOURCE_STATE_COMMON,
+                  bool leaveRealPresentAsCopyDest = false);
 
     bool Dispatch(IDXGISwapChain3* sc, ID3D12GraphicsCommandList* cmdList, ReprojectionParams& params,
                   ID3D12Resource* hudless, D3D12_RESOURCE_STATES state, ID3D12Resource* depth,

@@ -14,6 +14,7 @@ class RUI_Dx12 : public Shader_Dx12
 {
   private:
     bool _pm = false;
+    bool _useHwBlend = false;
     FrameDescriptorHeap _frameHeaps[HC_NUM_OF_HEAPS];
 
     ID3D12Resource* _buffer[HC_NUM_OF_HEAPS] = {};

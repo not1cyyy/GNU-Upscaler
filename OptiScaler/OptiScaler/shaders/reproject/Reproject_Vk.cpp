@@ -49,22 +49,29 @@ constexpr VkFormat MaskFormat = VK_FORMAT_R8_UNORM;
 constexpr VkFormat CacheColorFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
 constexpr VkFormat CacheGeoFormat = VK_FORMAT_R16G16_SFLOAT;
 
-// Everything after waits for everything before, the passes read what the ones before them wrote
-static void Barrier(VkCommandBuffer cmdBuffer)
+static void ComputeBarrier(VkCommandBuffer cmdBuffer)
 {
     VkMemoryBarrier barrier { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
-    barrier.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
-    barrier.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+    barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
 
-    vkCmdPipelineBarrier(cmdBuffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1,
+    vkCmdPipelineBarrier(cmdBuffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1,
+                         &barrier, 0, nullptr, 0, nullptr);
+}
+
+static void ComputeToTransferBarrier(VkCommandBuffer cmdBuffer)
+{
+    VkMemoryBarrier barrier { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+    barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+
+    vkCmdPipelineBarrier(cmdBuffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1,
                          &barrier, 0, nullptr, 0, nullptr);
 }
 
 static void ImageBarrier(VkCommandBuffer cmdBuffer, VkImage image, VkImageLayout oldLayout, VkImageLayout newLayout)
 {
     VkImageMemoryBarrier barrier { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
-    barrier.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
-    barrier.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
     barrier.oldLayout = oldLayout;
     barrier.newLayout = newLayout;
     barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
@@ -72,8 +79,42 @@ static void ImageBarrier(VkCommandBuffer cmdBuffer, VkImage image, VkImageLayout
     barrier.image = image;
     barrier.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, VK_REMAINING_ARRAY_LAYERS };
 
-    vkCmdPipelineBarrier(cmdBuffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0,
-                         nullptr, 0, nullptr, 1, &barrier);
+    VkPipelineStageFlags srcStage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+    VkPipelineStageFlags dstStage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+
+    if (oldLayout == VK_IMAGE_LAYOUT_UNDEFINED)
+    {
+        barrier.srcAccessMask = 0;
+        srcStage = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+    }
+    else if (oldLayout == VK_IMAGE_LAYOUT_GENERAL)
+    {
+        barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        srcStage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+    }
+    else
+    {
+        barrier.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+        srcStage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    }
+
+    if (newLayout == VK_IMAGE_LAYOUT_GENERAL)
+    {
+        barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        dstStage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+    }
+    else if (newLayout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL)
+    {
+        barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        dstStage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+    }
+    else
+    {
+        barrier.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+        dstStage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    }
+
+    vkCmdPipelineBarrier(cmdBuffer, srcStage, dstStage, 0, 0, nullptr, 0, nullptr, 1, &barrier);
 }
 
 bool Reproject_Vk::CreateBuffer(Buffer& buffer, VkDeviceSize size, VkBufferUsageFlags usage, bool hostVisible)
@@ -507,15 +548,16 @@ bool Reproject_Vk::Dispatch(VkCommandBuffer cmdBuffer, ReprojectionParams& param
     ImageBarrier(cmdBuffer, GetImage(), VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
 
     // The buffers are reused from the previous dispatch
-    Barrier(cmdBuffer);
+    ComputeBarrier(cmdBuffer);
 
     vkCmdBindDescriptorSets(cmdBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, _pipelineLayout, 0, 1, &set, 0, nullptr);
 
-    auto dispatch = [&](VkPipeline pipeline, uint32_t x, uint32_t y, uint32_t z)
+    auto dispatch = [&](VkPipeline pipeline, uint32_t x, uint32_t y, uint32_t z, bool emitBarrier = true)
     {
         vkCmdBindPipeline(cmdBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
         vkCmdDispatch(cmdBuffer, x, y, z);
-        Barrier(cmdBuffer);
+        if (emitBarrier)
+            ComputeBarrier(cmdBuffer);
     };
 
     // Depth mask prepass, writes straight to _depthMask when CutoffExpandPx == 0
@@ -530,7 +572,8 @@ bool Reproject_Vk::Dispatch(VkCommandBuffer cmdBuffer, ReprojectionParams& param
     // Motion vector statistics, a single group
     if (plan.statsUpdate)
     {
-        dispatch(_statsPipeline, 1, 1, 1);
+        dispatch(_statsPipeline, 1, 1, 1, false);
+        ComputeToTransferBarrier(cmdBuffer);
 
         auto& readback = _statsReadback[plan.statsSlot];
         VkBufferCopy region { 0, 0, StatsCount * sizeof(uint32_t) };
@@ -553,7 +596,7 @@ bool Reproject_Vk::Dispatch(VkCommandBuffer cmdBuffer, ReprojectionParams& param
     uint32_t dispatchWidth = (presentExtent.width + InNumThreadsX - 1) / InNumThreadsX;
     uint32_t dispatchHeight = (presentExtent.height + InNumThreadsY - 1) / InNumThreadsY;
 
-    dispatch(_pipeline, dispatchWidth, dispatchHeight, 1);
+    dispatch(_pipeline, dispatchWidth, dispatchHeight, 1, false);
 
     ImageBarrier(cmdBuffer, GetImage(), VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
 

@@ -118,7 +118,7 @@ bool FFXFeatureDx12::EvaluateInternal(ID3D12GraphicsCommandList* InCommandList, 
                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         }
 
-        paramColor = ClampColorInput(InCommandList, paramColor);
+        paramColor = ClampColorInput(InCommandList, paramColor, params.renderSize.width, params.renderSize.height);
         params.color = ffxApiGetResourceDX12(paramColor, FFX_API_RESOURCE_STATE_COMPUTE_READ);
     }
     else
@@ -415,13 +415,19 @@ bool FFXFeatureDx12::EvaluateInternal(ID3D12GraphicsCommandList* InCommandList, 
     return true;
 }
 
-ID3D12Resource* FFXFeatureDx12::ClampColorInput(ID3D12GraphicsCommandList* InCommandList, ID3D12Resource* InColor)
+ID3D12Resource* FFXFeatureDx12::ClampColorInput(ID3D12GraphicsCommandList* InCommandList, ID3D12Resource* InColor,
+                                                UINT width, UINT height)
 {
     if (Version().major < 4 || !ColorClamp_Dx12::NeedsClamp(InColor->GetDesc().Format))
         return InColor;
 
     // Only FP8 is known to handle +Inf, an unknown model gets the clamp too
-    if (FSR4Models::ActiveModel(_upscalerModule) == FSR4Model::FP8)
+    if (_cachedFp8Module != _upscalerModule)
+    {
+        _cachedFp8Module = _upscalerModule;
+        _isFp8Model = (FSR4Models::ActiveModel(_upscalerModule) == FSR4Model::FP8);
+    }
+    if (_isFp8Model)
         return InColor;
 
     if (_colorClamp == nullptr)
@@ -435,7 +441,7 @@ ID3D12Resource* FFXFeatureDx12::ClampColorInput(ID3D12GraphicsCommandList* InCom
 
     _colorClamp->SetBufferState(InCommandList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 
-    if (!_colorClamp->Dispatch(InCommandList, InColor))
+    if (!_colorClamp->Dispatch(InCommandList, InColor, width, height))
         return InColor;
 
     _colorClamp->SetBufferState(InCommandList, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
@@ -533,6 +539,9 @@ bool FFXFeatureDx12::InitFFX(const NVSDK_NGX_Parameter* InParameters)
 
         _name = "FSR";
     }
+
+    _cachedFp8Module = _upscalerModule;
+    _isFp8Model = (FSR4Models::ActiveModel(_upscalerModule) == FSR4Model::FP8);
 
     SetInit(true);
 

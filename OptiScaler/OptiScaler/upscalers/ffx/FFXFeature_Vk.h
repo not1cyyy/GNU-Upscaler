@@ -24,15 +24,40 @@ class FFXFeatureVk : public FFXFeature, public IFeature_Vk
 
     std::unique_ptr<ColorClamp_Vk> _colorClamp = nullptr;
     NVSDK_NGX_Resource_VK _clampedColor {};
+    HMODULE _cachedFp8Module = nullptr;
+    bool _isFp8Model = false;
 
-    NVSDK_NGX_Resource_VK* ClampColorInput(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Resource_VK* InColor);
+    NVSDK_NGX_Resource_VK* ClampColorInput(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Resource_VK* InColor,
+                                           uint32_t width = 0, uint32_t height = 0);
 
     uint32_t _pipelineLayouts = 0;
     uint32_t _modelPipelineLayouts = 0;
     bool ReplaceContext(const NVSDK_NGX_Parameter* InParameters);
 
     // Last logged inputs of the driver provided FSR 4
-    std::string _lastFsr4Inputs;
+    struct Fsr4ResourceKey
+    {
+        uint32_t width = 0;
+        uint32_t height = 0;
+        int vkFormat = 0;
+        uint32_t ffxFormat = 0;
+        uint32_t usage = 0;
+        bool present = false;
+        bool hasVkRes = false;
+        bool operator==(const Fsr4ResourceKey&) const = default;
+    };
+
+    struct Fsr4InputsKey
+    {
+        int activeModel = -1;
+        uint32_t contextFlags = 0;
+        uint32_t dispatchFlags = 0;
+        Fsr4ResourceKey res[5] {};
+        bool valid = false;
+        bool operator==(const Fsr4InputsKey&) const = default;
+    };
+
+    Fsr4InputsKey _lastFsr4InputsKey {};
 
   protected:
     bool InitFFX(const NVSDK_NGX_Parameter* InParameters);

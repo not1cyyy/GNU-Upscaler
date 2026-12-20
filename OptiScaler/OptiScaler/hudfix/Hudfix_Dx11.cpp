@@ -521,14 +521,14 @@ bool Hudfix_Dx11::PublishCaptureToFg(ID3D11DeviceContext* context, Dx11ResourceI
         setResource.cmdList = cmdList;
         setResource.resource = _formatTransfer[index]->Buffer();
         setResource.state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-        setResource.validity = FG_ResourceValidity::ValidNow;
+        setResource.validity = FG_ResourceValidity::UntilPresent;
     }
     else
     {
         setResource.cmdList = cmdList;
         setResource.resource = shared;
         setResource.state = D3D12_RESOURCE_STATE_COMMON;
-        setResource.validity = FG_ResourceValidity::ValidNow;
+        setResource.validity = FG_ResourceValidity::UntilPresent;
     }
 
     return fg->SetResource(&setResource);

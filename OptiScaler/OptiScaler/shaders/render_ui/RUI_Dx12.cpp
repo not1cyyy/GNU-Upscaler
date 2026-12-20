@@ -84,61 +84,89 @@ RUI_Dx12::RUI_Dx12(std::string InName, ID3D12Device* InDevice, bool preMultiplie
     D3D12_GRAPHICS_PIPELINE_STATE_DESC graphicsPsoDesc {};
     graphicsPsoDesc.pRootSignature = _rootSignature;
 
-    // render_ui_pm shaders blend straight alpha, render_ui ones premultiplied
-    if (Config::Instance()->UsePrecompiledShaders.value_or_default())
+    // Prefer hardware alpha blending so we can skip the full-screen backbuffer copy and SRV 1 read
+    vs = CompileShader(ruiHwBlendCode.c_str(), "VSMain", "vs_5_1");
+    ps = CompileShader(ruiHwBlendCode.c_str(), "PSMain", "ps_5_1");
+
+    if (vs != nullptr && ps != nullptr)
     {
-        if (preMultipliedAlpha)
-        {
-            graphicsPsoDesc.VS =
-                CD3DX12_SHADER_BYTECODE(reinterpret_cast<const void*>(render_ui_VS_cso), sizeof(render_ui_VS_cso));
-            graphicsPsoDesc.PS =
-                CD3DX12_SHADER_BYTECODE(reinterpret_cast<const void*>(render_ui_PS_cso), sizeof(render_ui_PS_cso));
-        }
-        else
-        {
-            graphicsPsoDesc.VS = CD3DX12_SHADER_BYTECODE(reinterpret_cast<const void*>(render_ui_pm_VS_cso),
-                                                         sizeof(render_ui_pm_VS_cso));
-            graphicsPsoDesc.PS = CD3DX12_SHADER_BYTECODE(reinterpret_cast<const void*>(render_ui_pm_PS_cso),
-                                                         sizeof(render_ui_pm_PS_cso));
-        }
+        _useHwBlend = true;
+        graphicsPsoDesc.VS = { vs->GetBufferPointer(), vs->GetBufferSize() };
+        graphicsPsoDesc.PS = { ps->GetBufferPointer(), ps->GetBufferSize() };
+        graphicsPsoDesc.BlendState = CD3DX12_BLEND_DESC(D3D12_DEFAULT);
+        auto& rtBlend = graphicsPsoDesc.BlendState.RenderTarget[0];
+        rtBlend.BlendEnable = TRUE;
+        rtBlend.SrcBlend = preMultipliedAlpha ? D3D12_BLEND_ONE : D3D12_BLEND_SRC_ALPHA;
+        rtBlend.DestBlend = D3D12_BLEND_INV_SRC_ALPHA;
+        rtBlend.BlendOp = D3D12_BLEND_OP_ADD;
+        rtBlend.SrcBlendAlpha = D3D12_BLEND_ONE;
+        rtBlend.DestBlendAlpha = D3D12_BLEND_ZERO;
+        rtBlend.BlendOpAlpha = D3D12_BLEND_OP_ADD;
+        rtBlend.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
     }
     else
     {
-        if (preMultipliedAlpha)
+        if (vs != nullptr)
+            vs->Release();
+        if (ps != nullptr)
+            ps->Release();
+
+        // Fallback to precompiled dual-SRV shaders
+        if (Config::Instance()->UsePrecompiledShaders.value_or_default())
         {
-            vs = CompileShader(ruiCode.c_str(), "VSMain", "vs_5_1");
-            if (vs != nullptr)
-                graphicsPsoDesc.VS = { vs->GetBufferPointer(), vs->GetBufferSize() };
-            else
+            if (preMultipliedAlpha)
+            {
                 graphicsPsoDesc.VS =
                     CD3DX12_SHADER_BYTECODE(reinterpret_cast<const void*>(render_ui_VS_cso), sizeof(render_ui_VS_cso));
-
-            ps = CompileShader(ruiCode.c_str(), "PSMain", "ps_5_1");
-            if (ps != nullptr)
-                graphicsPsoDesc.PS = { ps->GetBufferPointer(), ps->GetBufferSize() };
-            else
                 graphicsPsoDesc.PS =
                     CD3DX12_SHADER_BYTECODE(reinterpret_cast<const void*>(render_ui_PS_cso), sizeof(render_ui_PS_cso));
+            }
+            else
+            {
+                graphicsPsoDesc.VS = CD3DX12_SHADER_BYTECODE(reinterpret_cast<const void*>(render_ui_pm_VS_cso),
+                                                             sizeof(render_ui_pm_VS_cso));
+                graphicsPsoDesc.PS = CD3DX12_SHADER_BYTECODE(reinterpret_cast<const void*>(render_ui_pm_PS_cso),
+                                                             sizeof(render_ui_pm_PS_cso));
+            }
         }
         else
         {
-            vs = CompileShader(ruipmCode.c_str(), "VSMain", "vs_5_1");
-            if (vs != nullptr)
-                graphicsPsoDesc.VS = { vs->GetBufferPointer(), vs->GetBufferSize() };
-            else
-                graphicsPsoDesc.VS = CD3DX12_SHADER_BYTECODE(reinterpret_cast<const void*>(render_ui_pm_VS_cso),
-                                                             sizeof(render_ui_pm_VS_cso));
+            if (preMultipliedAlpha)
+            {
+                vs = CompileShader(ruiCode.c_str(), "VSMain", "vs_5_1");
+                if (vs != nullptr)
+                    graphicsPsoDesc.VS = { vs->GetBufferPointer(), vs->GetBufferSize() };
+                else
+                    graphicsPsoDesc.VS = CD3DX12_SHADER_BYTECODE(reinterpret_cast<const void*>(render_ui_VS_cso),
+                                                                 sizeof(render_ui_VS_cso));
 
-            ps = CompileShader(ruipmCode.c_str(), "PSMain", "ps_5_1");
-            if (ps != nullptr)
-                graphicsPsoDesc.PS = { ps->GetBufferPointer(), ps->GetBufferSize() };
+                ps = CompileShader(ruiCode.c_str(), "PSMain", "ps_5_1");
+                if (ps != nullptr)
+                    graphicsPsoDesc.PS = { ps->GetBufferPointer(), ps->GetBufferSize() };
+                else
+                    graphicsPsoDesc.PS = CD3DX12_SHADER_BYTECODE(reinterpret_cast<const void*>(render_ui_PS_cso),
+                                                                 sizeof(render_ui_PS_cso));
+            }
             else
-                graphicsPsoDesc.PS = CD3DX12_SHADER_BYTECODE(reinterpret_cast<const void*>(render_ui_pm_PS_cso),
-                                                             sizeof(render_ui_pm_PS_cso));
+            {
+                vs = CompileShader(ruipmCode.c_str(), "VSMain", "vs_5_1");
+                if (vs != nullptr)
+                    graphicsPsoDesc.VS = { vs->GetBufferPointer(), vs->GetBufferSize() };
+                else
+                    graphicsPsoDesc.VS = CD3DX12_SHADER_BYTECODE(reinterpret_cast<const void*>(render_ui_pm_VS_cso),
+                                                                 sizeof(render_ui_pm_VS_cso));
+
+                ps = CompileShader(ruipmCode.c_str(), "PSMain", "ps_5_1");
+                if (ps != nullptr)
+                    graphicsPsoDesc.PS = { ps->GetBufferPointer(), ps->GetBufferSize() };
+                else
+                    graphicsPsoDesc.PS = CD3DX12_SHADER_BYTECODE(reinterpret_cast<const void*>(render_ui_pm_PS_cso),
+                                                                 sizeof(render_ui_pm_PS_cso));
+            }
         }
-    }
 
-    graphicsPsoDesc.BlendState = CD3DX12_BLEND_DESC(D3D12_DEFAULT);
+        graphicsPsoDesc.BlendState = CD3DX12_BLEND_DESC(D3D12_DEFAULT);
+    }
     graphicsPsoDesc.RasterizerState = CD3DX12_RASTERIZER_DESC(D3D12_DEFAULT);
     graphicsPsoDesc.DepthStencilState = CD3DX12_DEPTH_STENCIL_DESC(D3D12_DEFAULT);
     graphicsPsoDesc.DepthStencilState.DepthEnable = FALSE;
@@ -197,24 +225,40 @@ bool RUI_Dx12::Dispatch(IDXGISwapChain3* sc, ID3D12GraphicsCommandList* cmdList,
     _counter++;
     _counter = _counter % HC_NUM_OF_HEAPS;
 
-    if (!CreateBufferResource(_counter, _device, scBuffer.Get(), D3D12_RESOURCE_STATE_COPY_DEST))
+    if (_useHwBlend)
     {
-        LOG_ERROR("CreateBufferResource error!");
-        return false;
+        D3D12_RESOURCE_BARRIER barriers[2] {};
+        UINT barrierCount = 0;
+        barriers[barrierCount++] = CD3DX12_RESOURCE_BARRIER::Transition(
+            scBuffer.Get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        if (state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)
+        {
+            barriers[barrierCount++] =
+                CD3DX12_RESOURCE_BARRIER::Transition(hudless, state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        }
+        cmdList->ResourceBarrier(barrierCount, barriers);
     }
+    else
+    {
+        if (!CreateBufferResource(_counter, _device, scBuffer.Get(), D3D12_RESOURCE_STATE_COPY_DEST))
+        {
+            LOG_ERROR("CreateBufferResource error!");
+            return false;
+        }
 
-    // Copy Swapchain Buffer to read buffer
-    SetBufferState(_counter, cmdList, D3D12_RESOURCE_STATE_COPY_DEST);
-    ResourceBarrier(cmdList, scBuffer.Get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        // Copy Swapchain Buffer to read buffer
+        SetBufferState(_counter, cmdList, D3D12_RESOURCE_STATE_COPY_DEST);
+        ResourceBarrier(cmdList, scBuffer.Get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE);
 
-    if (_buffer[_counter] != nullptr)
-        cmdList->CopyResource(_buffer[_counter], scBuffer.Get());
+        if (_buffer[_counter] != nullptr)
+            cmdList->CopyResource(_buffer[_counter], scBuffer.Get());
 
-    ResourceBarrier(cmdList, scBuffer.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
-    SetBufferState(_counter, cmdList, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        ResourceBarrier(cmdList, scBuffer.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        SetBufferState(_counter, cmdList, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
 
-    if (state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)
-        ResourceBarrier(cmdList, hudless, state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        if (state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)
+            ResourceBarrier(cmdList, hudless, state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    }
 
     // Start setting pipeline
     UINT outWidth = scDesc.BufferDesc.Width;
@@ -224,7 +268,8 @@ bool RUI_Dx12::Dispatch(IDXGISwapChain3* sc, ID3D12GraphicsCommandList* cmdList,
 
     // Create views
     CreateShaderResourceView(_device, hudless, currentHeap.GetSrvCPU(0));
-    CreateShaderResourceView(_device, _buffer[_counter], currentHeap.GetSrvCPU(1));
+    if (!_useHwBlend)
+        CreateShaderResourceView(_device, _buffer[_counter], currentHeap.GetSrvCPU(1));
     CreateRenderTargetView(_device, scBuffer.Get(), currentHeap.GetRtvCPU(0), 0);
 
     ID3D12DescriptorHeap* heaps[] = { currentHeap.GetHeapCSU() };
@@ -255,10 +300,16 @@ bool RUI_Dx12::Dispatch(IDXGISwapChain3* sc, ID3D12GraphicsCommandList* cmdList,
     cmdList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     cmdList->DrawInstanced(3, 1, 0, 0);
 
-    ResourceBarrier(cmdList, scBuffer.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
-
+    D3D12_RESOURCE_BARRIER postBarriers[2] {};
+    UINT postBarrierCount = 0;
+    postBarriers[postBarrierCount++] = CD3DX12_RESOURCE_BARRIER::Transition(
+        scBuffer.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
     if (state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)
-        ResourceBarrier(cmdList, hudless, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, state);
+    {
+        postBarriers[postBarrierCount++] =
+            CD3DX12_RESOURCE_BARRIER::Transition(hudless, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, state);
+    }
+    cmdList->ResourceBarrier(postBarrierCount, postBarriers);
 
     return true;
 }

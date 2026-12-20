@@ -7,10 +7,20 @@
 bool ColorClamp_Dx12::CreateBufferResource(ID3D12Device* InDevice, ID3D12Resource* InSource,
                                            D3D12_RESOURCE_STATES InState)
 {
+    DXGI_FORMAT targetFormat = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    if (InSource != nullptr && TranslateTypelessFormats(InSource->GetDesc().Format) == DXGI_FORMAT_R11G11B10_FLOAT)
+    {
+        D3D12_FEATURE_DATA_FORMAT_SUPPORT support { DXGI_FORMAT_R11G11B10_FLOAT };
+        if (SUCCEEDED(InDevice->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support, sizeof(support))) &&
+            (support.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE) != 0)
+        {
+            targetFormat = DXGI_FORMAT_R11G11B10_FLOAT;
+        }
+    }
+
     auto oldBuffer = _buffer;
     auto result = Shader_Dx12::CreateBufferResource(InDevice, InSource, InState, &_buffer,
-                                                    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, 0, 0,
-                                                    DXGI_FORMAT_R16G16B16A16_FLOAT);
+                                                    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, 0, 0, targetFormat);
 
     if (result && _buffer != oldBuffer)
     {
@@ -41,7 +51,8 @@ bool ColorClamp_Dx12::NeedsClamp(DXGI_FORMAT InFormat)
     }
 }
 
-bool ColorClamp_Dx12::Dispatch(ID3D12GraphicsCommandList* InCmdList, ID3D12Resource* InResource)
+bool ColorClamp_Dx12::Dispatch(ID3D12GraphicsCommandList* InCmdList, ID3D12Resource* InResource, UINT width,
+                               UINT height)
 {
     if (!_init || _device == nullptr || InCmdList == nullptr || InResource == nullptr || _buffer == nullptr)
         return false;
@@ -66,8 +77,11 @@ bool ColorClamp_Dx12::Dispatch(ID3D12GraphicsCommandList* InCmdList, ID3D12Resou
     InCmdList->SetComputeRootDescriptorTable(0, currentHeap.GetTableGPUStart());
 
     auto bufferDesc = _buffer->GetDesc();
-    auto dispatchWidth = static_cast<UINT>((bufferDesc.Width + InNumThreadsX - 1) / InNumThreadsX);
-    auto dispatchHeight = (bufferDesc.Height + InNumThreadsY - 1) / InNumThreadsY;
+    const UINT targetW =
+        (width > 0 && width < bufferDesc.Width) ? width : static_cast<UINT>(bufferDesc.Width);
+    const UINT targetH = (height > 0 && height < bufferDesc.Height) ? height : bufferDesc.Height;
+    auto dispatchWidth = (targetW + InNumThreadsX - 1) / InNumThreadsX;
+    auto dispatchHeight = (targetH + InNumThreadsY - 1) / InNumThreadsY;
 
     InCmdList->Dispatch(dispatchWidth, dispatchHeight, 1);
 

@@ -17,7 +17,8 @@ class ColorClamp_Vk : public Shader_Vk
     bool CreateImage(uint32_t width, uint32_t height);
 
     // InResourceView is read in SHADER_READ_ONLY_OPTIMAL, the image is written in GENERAL
-    bool Dispatch(VkCommandBuffer InCmdList, VkImageView InResourceView);
+    bool Dispatch(VkCommandBuffer InCmdList, VkImageView InResourceView, uint32_t dispatchWidth = 0,
+                  uint32_t dispatchHeight = 0);
 
     // Only float formats can hold Inf or NaN
     static bool NeedsClamp(VkFormat InFormat);

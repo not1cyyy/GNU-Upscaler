@@ -54,7 +54,11 @@ void CSMain(uint3 dispatchThreadID : SV_DispatchThreadID)
     for (int y = -radius; y <= radius; ++y)
     {
         int sampleY = clamp(pixelCoord.y + y, 0, maxY);
-        mask = max(mask, DepthMaskTemp.Load(int3(pixelCoord.x, sampleY, 0)));
+        if (DepthMaskTemp.Load(int3(pixelCoord.x, sampleY, 0)) > 0.5f)
+        {
+            mask = 1.0f;
+            break;
+        }
     }
 
     DepthMaskOut[pixelCoord] = mask;

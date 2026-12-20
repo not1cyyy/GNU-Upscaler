@@ -257,7 +257,7 @@ static void fgLogCallback(uint32_t type, const wchar_t* message)
         spdlog::warn("FFX FG Callback: {}", message_str);
 }
 
-bool FSRFG_Dx12::Dispatch()
+bool FSRFG_Dx12::Dispatch(bool deferExecute)
 {
     LOG_FUNC();
 
@@ -567,7 +567,10 @@ bool FSRFG_Dx12::Dispatch()
         {
             _fgCommandList[fIndex]->Close();
             _waitingExecute[fIndex] = true;
-            dispatchResult = ExecuteCommandList(fIndex);
+            if (deferExecute)
+                dispatchResult = true;
+            else
+                dispatchResult = ExecuteCommandList(fIndex);
         }
     }
 
@@ -2037,13 +2040,9 @@ bool FSRFG_Dx12::Present()
 
     bool result = false;
 
-    // if (IsActive() && !IsPaused())
-    {
-        SubmitFrameCommandLists(fIndex);
-    }
-
     if ((_fgFramePresentId - _lastFGFramePresentId) > 3 && IsActive() && !_waitingNewFrameData)
     {
+        SubmitFrameCommandLists(fIndex);
         LOG_DEBUG("Pausing FG");
         Deactivate();
         _waitingNewFrameData = true;
@@ -2052,5 +2051,59 @@ bool FSRFG_Dx12::Present()
 
     _fgFramePresentId++;
 
-    return Dispatch();
+    const bool dispatchResult = Dispatch(true);
+
+    // Batch _uiCommandList, _scCommandList, and _fgCommandList into one ExecuteCommandLists + one SignalSCFence()
+    bool uiReady = false;
+    if (_uiCommandListResetted[fIndex])
+    {
+        const auto closeResult = _uiCommandList[fIndex]->Close();
+        if (closeResult == S_OK)
+            uiReady = true;
+        else
+            LOG_ERROR("_uiCommandList[{}]->Close() error: {:X}", fIndex, (UINT) closeResult);
+        _uiCommandListResetted[fIndex] = false;
+    }
+
+    bool scReady = false;
+    if (_scCommandListResetted[fIndex])
+    {
+        const auto closeResult = _scCommandList[fIndex]->Close();
+        if (closeResult == S_OK)
+            scReady = true;
+        else
+            LOG_ERROR("_scCommandList[{}]->Close() error: {:X}", fIndex, (UINT) closeResult);
+        _scCommandListResetted[fIndex] = false;
+    }
+
+    const bool fgReady = _waitingExecute[fIndex];
+
+    ID3D12CommandList* batchLists[3] {};
+    UINT batchCount = 0;
+    if (uiReady)
+        batchLists[batchCount++] = _uiCommandList[fIndex];
+    if (scReady)
+        batchLists[batchCount++] = _scCommandList[fIndex];
+    if (fgReady)
+        batchLists[batchCount++] = _fgCommandList[fIndex];
+
+    if (batchCount > 0 && _gameCommandQueue != nullptr)
+        _gameCommandQueue->ExecuteCommandLists(batchCount, batchLists);
+
+    if (uiReady && _uiFence != nullptr && _gameCommandQueue != nullptr)
+        _gameCommandQueue->Signal(_uiFence, _uiAllocatorFenceValues[fIndex]);
+
+    if (scReady || fgReady)
+    {
+        const UINT64 fenceVal = SignalSCFence();
+        if (scReady)
+            _scAllocatorFenceValues[fIndex] = fenceVal;
+        if (fgReady)
+        {
+            _fgAllocatorFenceValues[fIndex] = fenceVal;
+            SetExecuted(fIndex);
+        }
+    }
+
+    return dispatchResult;
 }

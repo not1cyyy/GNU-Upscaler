@@ -15,12 +15,15 @@ class FFXFeatureDx12 : public FFXFeature, public IFeature_Dx12
 
     std::unique_ptr<ColorClamp_Dx12> _colorClamp;
     HMODULE _upscalerModule = nullptr;
+    HMODULE _cachedFp8Module = nullptr;
+    bool _isFp8Model = false;
 
     // Custom upscaler dll, nullptr for the regular FFX ones
     CustomFfxModule* _customUpscaler = nullptr;
 
     NVSDK_NGX_Parameter* SetParameters(NVSDK_NGX_Parameter* InParameters);
-    ID3D12Resource* ClampColorInput(ID3D12GraphicsCommandList* InCommandList, ID3D12Resource* InColor);
+    ID3D12Resource* ClampColorInput(ID3D12GraphicsCommandList* InCommandList, ID3D12Resource* InColor,
+                                    UINT width = 0, UINT height = 0);
 
   protected:
     bool InitFFX(const NVSDK_NGX_Parameter* InParameters);

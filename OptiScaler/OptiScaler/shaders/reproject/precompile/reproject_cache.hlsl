@@ -134,20 +134,30 @@ float3 CubeTexelDir(uint3 id)
     return normalize(dir);
 }
 
-bool SamplePrev(float3 dir, out float3 color, out float dist, out float weight)
+bool SamplePrevGeo(float3 dir, out float dist, out float weight)
 {
     float2 geo = PrevCacheGeo.SampleLevel(BilinearClampSampler, dir, 0.0f);
     weight = geo.y;
 
     if (weight < 0.01f)
     {
-        color = 0.0f;
         dist = 0.0f;
         return false;
     }
 
-    color = PrevCacheColor.SampleLevel(BilinearClampSampler, dir, 0.0f) / weight;
     dist = geo.x / weight;
+    return true;
+}
+
+bool SamplePrev(float3 dir, out float3 color, out float dist, out float weight)
+{
+    if (!SamplePrevGeo(dir, dist, weight))
+    {
+        color = 0.0f;
+        return false;
+    }
+
+    color = PrevCacheColor.SampleLevel(BilinearClampSampler, dir, 0.0f) / weight;
     return true;
 }
 
@@ -194,11 +204,10 @@ void CSMain(uint3 id : SV_DispatchThreadID)
         return;
     }
 
-    float3 color;
     float dist;
     float weight;
 
-    if (!SamplePrev(dir, color, dist, weight))
+    if (!SamplePrevGeo(dir, dist, weight))
     {
         WriteCache(id, 0.0f, 0.0f, 0.0f);
         return;
@@ -209,28 +218,32 @@ void CSMain(uint3 id : SV_DispatchThreadID)
     float t = dist;
     float3 prevDir = dir;
 
-    [unroll]
-    for (int i = 0; i < 3; ++i)
+    if (dot(CameraDelta.xyz, CameraDelta.xyz) >= 1e-10f)
     {
-        prevDir = normalize(dir * t + CameraDelta.xyz);
+        [unroll]
+        for (int i = 0; i < 3; ++i)
+        {
+            prevDir = normalize(dir * t + CameraDelta.xyz);
 
-        if (!SamplePrev(prevDir, color, dist, weight))
+            if (!SamplePrevGeo(prevDir, dist, weight))
+            {
+                WriteCache(id, 0.0f, 0.0f, 0.0f);
+                return;
+            }
+
+            float3 surface = prevDir * dist - CameraDelta.xyz;
+            t = max(dot(surface, dir), CameraNear);
+        }
+
+        // Real parallax is tiny between two frames, a big jump means the distance doesn't match the camera units
+        // Dropping the texel is better than smearing it somewhere it doesn't belong
+        if (dot(prevDir, dir) < 0.996f) // ~5 degrees
         {
             WriteCache(id, 0.0f, 0.0f, 0.0f);
             return;
         }
-
-        float3 surface = prevDir * dist - CameraDelta.xyz;
-        t = max(dot(surface, dir), CameraNear);
     }
 
-    // Real parallax is tiny between two frames, a big jump means the distance doesn't match the camera units
-    // Dropping the texel is better than smearing it somewhere it doesn't belong
-    if (dot(prevDir, dir) < 0.996f) // ~5 degrees
-    {
-        WriteCache(id, 0.0f, 0.0f, 0.0f);
-        return;
-    }
-
+    float3 color = PrevCacheColor.SampleLevel(BilinearClampSampler, prevDir, 0.0f) / weight;
     WriteCache(id, color, t, saturate(weight - CacheDecay));
 }

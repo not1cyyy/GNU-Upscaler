@@ -175,34 +175,82 @@ bool HudCopy_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* 
     if (_buffer != previousBuffer)
         _buffer->SetName(L"HudCopy_Buffer");
 
-    ResourceBarrier(cmdList, present, presentState, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    const bool useTileSkip = Config::Instance()->FGHudCopyTileSkip.value_or_default() &&
+                             _tilePipelineState != nullptr && _tileMaskBuffer != nullptr;
 
-    cmdList->CopyResource(_buffer, present);
+    D3D12_RESOURCE_BARRIER preBarriers[3] {};
+    UINT preCount = 0;
 
-    // Make sure present is in D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
-    ResourceBarrier(cmdList, present, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    ResourceBarrier(cmdList, _buffer, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    if (useTileSkip)
+    {
+        if (presentState != D3D12_RESOURCE_STATE_COPY_SOURCE)
+            preBarriers[preCount++] =
+                CD3DX12_RESOURCE_BARRIER::Transition(present, presentState, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        if (preCount > 0)
+            cmdList->ResourceBarrier(preCount, preBarriers);
 
-    ResourceBarrier(cmdList, hudless, hudlessState, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        cmdList->CopyResource(_buffer, present);
+
+        preCount = 0;
+        preBarriers[preCount++] = CD3DX12_RESOURCE_BARRIER::Transition(
+            present, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    }
+    else
+    {
+        if (presentState != D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
+            preBarriers[preCount++] = CD3DX12_RESOURCE_BARRIER::Transition(
+                present, presentState, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    }
+
+    preBarriers[preCount++] = CD3DX12_RESOURCE_BARRIER::Transition(
+        _buffer, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    if (hudlessState != D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
+        preBarriers[preCount++] = CD3DX12_RESOURCE_BARRIER::Transition(
+            hudless, hudlessState, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+
+    if (preCount > 0)
+        cmdList->ResourceBarrier(preCount, preBarriers);
 
     auto presentDesc = present->GetDesc();
     if (!DispatchKernel(cmdList, hudless, present, hudDetectionThreshold, presentDesc.Width, presentDesc.Height))
     {
-        ResourceBarrier(cmdList, _buffer, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
-        ResourceBarrier(cmdList, present, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, presentState);
-        ResourceBarrier(cmdList, hudless, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, hudlessState);
+        D3D12_RESOURCE_BARRIER failBarriers[3] {};
+        UINT failCount = 0;
+        failBarriers[failCount++] = CD3DX12_RESOURCE_BARRIER::Transition(
+            _buffer, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
+        if (presentState != D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
+            failBarriers[failCount++] = CD3DX12_RESOURCE_BARRIER::Transition(
+                present, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, presentState);
+        if (hudlessState != D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
+            failBarriers[failCount++] = CD3DX12_RESOURCE_BARRIER::Transition(
+                hudless, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, hudlessState);
+        cmdList->ResourceBarrier(failCount, failBarriers);
         return false;
     }
 
-    ResourceBarrier(cmdList, _buffer, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
-    ResourceBarrier(cmdList, present, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+    D3D12_RESOURCE_BARRIER copyBarriers[2] {};
+    UINT copyCount = 0;
+    copyBarriers[copyCount++] = CD3DX12_RESOURCE_BARRIER::Transition(
+        _buffer, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    copyBarriers[copyCount++] = CD3DX12_RESOURCE_BARRIER::Transition(
+        present, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+    cmdList->ResourceBarrier(copyCount, copyBarriers);
 
     cmdList->CopyResource(present, _buffer);
 
     // Restore resource states
-    ResourceBarrier(cmdList, present, D3D12_RESOURCE_STATE_COPY_DEST, presentState);
-    ResourceBarrier(cmdList, hudless, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, hudlessState);
-    ResourceBarrier(cmdList, _buffer, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+    D3D12_RESOURCE_BARRIER postBarriers[3] {};
+    UINT postCount = 0;
+    if (presentState != D3D12_RESOURCE_STATE_COPY_DEST)
+        postBarriers[postCount++] =
+            CD3DX12_RESOURCE_BARRIER::Transition(present, D3D12_RESOURCE_STATE_COPY_DEST, presentState);
+    if (hudlessState != D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
+        postBarriers[postCount++] = CD3DX12_RESOURCE_BARRIER::Transition(
+            hudless, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, hudlessState);
+    postBarriers[postCount++] = CD3DX12_RESOURCE_BARRIER::Transition(
+        _buffer, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+    if (postCount > 0)
+        cmdList->ResourceBarrier(postCount, postBarriers);
 
     return true;
 }
@@ -237,12 +285,19 @@ bool HudCopy_Dx12::PrepareAsyncDispatch(ID3D12GraphicsCommandList* directCmdList
     ResourceBarrier(directCmdList, present, presentState, D3D12_RESOURCE_STATE_COPY_SOURCE);
     directCmdList->CopyResource(_buffer, present);
     directCmdList->CopyResource(_srcBuffer, present);
-    ResourceBarrier(directCmdList, present, D3D12_RESOURCE_STATE_COPY_SOURCE, presentState);
-
-    ResourceBarrier(directCmdList, _srcBuffer, D3D12_RESOURCE_STATE_COPY_DEST,
-                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    ResourceBarrier(directCmdList, _buffer, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-    ResourceBarrier(directCmdList, hudless, hudlessState, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    D3D12_RESOURCE_BARRIER postBarriers[4] {};
+    UINT postCount = 0;
+    if (presentState != D3D12_RESOURCE_STATE_COPY_SOURCE)
+        postBarriers[postCount++] =
+            CD3DX12_RESOURCE_BARRIER::Transition(present, D3D12_RESOURCE_STATE_COPY_SOURCE, presentState);
+    postBarriers[postCount++] = CD3DX12_RESOURCE_BARRIER::Transition(
+        _srcBuffer, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    postBarriers[postCount++] = CD3DX12_RESOURCE_BARRIER::Transition(
+        _buffer, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    if (hudlessState != D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
+        postBarriers[postCount++] = CD3DX12_RESOURCE_BARRIER::Transition(
+            hudless, hudlessState, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    directCmdList->ResourceBarrier(postCount, postBarriers);
 
     return true;
 }
