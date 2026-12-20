@@ -446,7 +446,7 @@ bool IFeature_Dx11wDx12::Evaluate(ID3D11DeviceContext* InDeviceContext, NVSDK_NG
         commandListExecuted = true;
 
         const auto fenceValue = ++Dx12FenceValue;
-        result = Dx12CommandQueue->Signal(Dx12Fence, fenceValue);
+        const HRESULT result = Dx12CommandQueue->Signal(Dx12Fence, fenceValue);
         if (result != S_OK)
         {
             LOG_ERROR("Dx12CommandQueue Signal failed for feature fence {}: {:X}", fenceValue, (UINT) result);

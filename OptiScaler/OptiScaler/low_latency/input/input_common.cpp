@@ -456,7 +456,12 @@ bool InputCommon::update_low_latency_tech(IUnknown* pDevice, API api, std::optio
 
     const auto configuredOutputVal = Config::Instance()->LowLatencyOutput.value_or_default();
     const auto activeFgOutputVal = State::Instance().activeFgOutput;
-    const unsigned long availMask = avaliableInputs.to_ulong();
+    unsigned long availMask = 0;
+    for (size_t i = 0; i < static_cast<size_t>(LowLatencyInput::_); ++i)
+    {
+        if (avaliableInputs[static_cast<LowLatencyInput>(i)])
+            availMask |= (1UL << i);
+    }
     const bool xefgUsesXell = xefg_uses_output_xell.load(std::memory_order_relaxed);
 
     if (!mode.has_value() && s_fastPathValid.load(std::memory_order_acquire) &&
