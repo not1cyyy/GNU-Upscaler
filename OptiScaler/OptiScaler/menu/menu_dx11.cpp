@@ -95,10 +95,8 @@ bool Menu_Dx11::Render(ID3D11DeviceContext* pCmdList, ID3D11Resource* outTexture
 
     frameCounter++;
 
-    // if (!IsVisible())
-    //	return true;
-
-    // LOG_FUNC();
+    if (_dx11Init && !MenuCommon::PrepareFrame())
+        return true;
 
     CreateRenderTarget(outTexture);
 

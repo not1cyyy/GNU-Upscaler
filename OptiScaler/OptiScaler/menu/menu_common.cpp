@@ -1936,7 +1936,7 @@ static ImVec4 toneMapColor(const ImVec4& color)
     }
 }
 
-static void MenuHdrCheck(ImGuiIO io)
+static void MenuHdrCheck()
 {
     if (!_hdrTonemapApplied)
     {
@@ -1958,7 +1958,7 @@ static void MenuHdrCheck(ImGuiIO io)
     }
 }
 
-static float MenuResolutionScale(ImGuiIO io)
+static float MenuResolutionScale(const ImGuiIO& io)
 {
     if (Config::Instance()->MenuScale.has_value())
         return Config::Instance()->MenuScale.value();
@@ -2440,7 +2440,7 @@ void MenuCommon::ApplyThemeStyle()
     c[ImGuiCol_ModalWindowDimBg] = modalDimBg;
 
     _hdrTonemapApplied = false;
-    MenuHdrCheck(ImGui::GetIO());
+    MenuHdrCheck();
 }
 
 static double lastTime = 0.0;
@@ -2725,15 +2725,28 @@ void MenuCommon::UpdateVersionAndStartupNotifications(RenderMenuContext& ctx)
     constexpr double splashTime = 7000.0;
     constexpr int updateNoticeTime = 10000;
 
-    // Version check state is copied while locked, then consumed by the UI render pass.
+    // Version check state is copied while locked, then cached once completed to avoid locking every frame.
+    static bool s_versionCompletedCached = false;
+    static bool s_cachedUpdateAvailable = false;
+    static std::string s_cachedLatestTag;
+    static std::string s_cachedLatestUrl;
+    static std::string s_cachedVersionError;
+
+    if (!s_versionCompletedCached || _isVisible)
     {
         std::scoped_lock lock(state.versionCheckMutex);
-        versionStatus.completed = state.versionCheckCompleted;
-        versionStatus.updateAvailable = state.updateAvailable;
-        versionStatus.latestTag = state.latestVersionTag;
-        versionStatus.latestUrl = state.latestVersionUrl;
-        versionStatus.error = state.versionCheckError;
+        s_versionCompletedCached = state.versionCheckCompleted;
+        s_cachedUpdateAvailable = state.updateAvailable;
+        s_cachedLatestTag = state.latestVersionTag;
+        s_cachedLatestUrl = state.latestVersionUrl;
+        s_cachedVersionError = state.versionCheckError;
     }
+
+    versionStatus.completed = s_versionCompletedCached;
+    versionStatus.updateAvailable = s_cachedUpdateAvailable;
+    versionStatus.latestTag = s_cachedLatestTag;
+    versionStatus.latestUrl = s_cachedLatestUrl;
+    versionStatus.error = s_cachedVersionError;
 
     ctx.currentVersionText = VersionCheck::CurrentVersionString();
 
@@ -2818,7 +2831,7 @@ void MenuCommon::BeginMenuFrameIfNeeded(RenderMenuContext& ctx)
 
         OptiInput::FeedImGui(_isVisible);
 
-        MenuHdrCheck(io);
+        MenuHdrCheck();
         UpdateOverlayFont();
         ImGui::NewFrame();
 
@@ -2904,6 +2917,9 @@ void MenuCommon::RenderSplashWindow(RenderMenuContext& ctx)
 
 void MenuCommon::RenderNotifications(RenderMenuContext& ctx)
 {
+    if (ImGui::notifications.empty())
+        return;
+
     auto config = ctx.config;
     auto& io = ctx.io;
 
@@ -2986,6 +3002,34 @@ void MenuCommon::UpdateFrameTimeAverages(RenderMenuContext& ctx)
 
         averageFrameTime = gFrameTimes.Average();
         averageUpscalerFT = gUpscalerTimes.Average();
+
+        // Only poll latency snapshots when latency rows/graph or the menu are actually visible
+        bool needLatencyStats = _isVisible;
+        if (!needLatencyStats && config->ShowFps.value_or_default())
+        {
+            const auto overlayType = config->FpsOverlayType.value_or_default();
+            if (overlayType >= FpsOverlay_LowLatencyTimings)
+            {
+                needLatencyStats = true;
+            }
+            else if (overlayType == FpsOverlay_Custom)
+            {
+                for (const auto& entry : OverlayRows(overlayType))
+                {
+                    if (entry.shown &&
+                        (entry.row == OverlayRow_SystemLatency || entry.row == OverlayRow_SystemLatencyGraph ||
+                         entry.row == OverlayRow_FrameLatency || entry.row == OverlayRow_FrameLatencyGraph ||
+                         entry.row == OverlayRow_InputLatency || entry.row == OverlayRow_InputLatencyGraph))
+                    {
+                        needLatencyStats = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if (!needLatencyStats)
+            return;
 
         // Compute system, frame, and input latency metrics for before/after reprojection comparison
         LatencySnapshot latSnap {};
@@ -12579,21 +12623,44 @@ bool MenuCommon::PrepareMenuFrameInternal(RenderMenuContext& ctx)
     return NeedsMenuFrame(ctx);
 }
 
+std::unique_ptr<MenuCommon::RenderMenuContext> MenuCommon::_menuCtxPool;
+
 bool MenuCommon::PrepareFrame()
 {
-    _preparedMenuCtx.reset();
+    if (_preparedMenuCtx)
+    {
+        _menuCtxPool = std::move(_preparedMenuCtx);
+        _preparedMenuCtx.reset();
+    }
 
     if (!_isInited)
         return false;
 
-    auto ctx =
-        std::unique_ptr<RenderMenuContext>(new RenderMenuContext { State::Instance(), Config::Instance(), ImGui::GetIO() });
+    ImGuiIO& io = ImGui::GetIO();
+    std::unique_ptr<RenderMenuContext> ctx;
+    if (_menuCtxPool && &_menuCtxPool->io == &io)
+    {
+        ctx = std::move(_menuCtxPool);
+        ctx->now = 0.0;
+        ctx->currentFeature = nullptr;
+        ctx->newFrame = false;
+        ctx->menuResScale = 1.0f;
+        ctx->frameTime = 0.0;
+        ctx->frameRate = 0.0;
+        ctx->fgOutputFrameTimeMs = 0.0;
+        ctx->frameTimesCalculated = false;
+    }
+    else
+    {
+        ctx = std::unique_ptr<RenderMenuContext>(new RenderMenuContext { State::Instance(), Config::Instance(), io });
+    }
     ctx->now = Util::MillisecondsNow();
     ctx->currentFeature = ctx->state.currentFeature;
 
     if (!PrepareMenuFrameInternal(*ctx))
     {
         OptiInput::EndFrame(_isVisible);
+        _menuCtxPool = std::move(ctx);
         return false;
     }
 
@@ -12605,6 +12672,8 @@ bool MenuCommon::RenderMenu()
 {
     if (!_isInited)
     {
+        if (_preparedMenuCtx)
+            _menuCtxPool = std::move(_preparedMenuCtx);
         _preparedMenuCtx.reset();
         return false;
     }
@@ -12648,10 +12717,12 @@ bool MenuCommon::RenderMenu()
     // 4) Draw the full settings menu last so popups and child windows keep their existing behavior.
     RenderMainMenuWindow(ctx);
 
-    if (ctx.newFrame)
+    const bool drewNewFrame = ctx.newFrame;
+    if (drewNewFrame)
         ImGui::EndFrame();
 
-    return ctx.newFrame;
+    _menuCtxPool = std::move(preparedCtx);
+    return drewNewFrame;
 }
 
 void MenuCommon::Init(HWND InHwnd, bool isUWP)

@@ -285,7 +285,7 @@ static RootRestoreHook<PFN_SetGraphicsRootShaderResourceView> s_SetGraphicsRootS
 static RootRestoreHook<PFN_SetGraphicsRootUnorderedAccessView> s_SetGraphicsRootUnorderedAccessView {};
 
 static std::mutex s_lateHookMutex;
-static bool s_lateHooksInstalled = false;
+static std::atomic<bool> s_lateHooksInstalled { false };
 
 // Raised while a late hook calls down the chain and while restoring
 static thread_local int t_suppressRecording = 0;
@@ -539,6 +539,13 @@ static void RecordRootSignature(ID3D12GraphicsCommandList* commandList, ID3D12Ro
 
     if (pRootSignature == nullptr || !PipelineTraits<P>::Enabled())
         return;
+
+    if (!config->ExtendedStateRestore.value_or_default())
+    {
+        auto& bindings = PipelineTraits<P>::Bindings(*GetCmdListState(commandList, true));
+        bindings.signature = pRootSignature;
+        return;
+    }
 
     auto& bindings = PipelineTraits<P>::Bindings(*GetCmdListState(commandList, true));
 
@@ -1052,16 +1059,16 @@ static bool s_earlyHooksInstalled = false;
 
 void D3D12Hooks::HookToCommandListLate(ID3D12GraphicsCommandList* commandList)
 {
-    if (commandList == nullptr)
+    if (commandList == nullptr || s_lateHooksInstalled.load(std::memory_order_acquire))
         return;
 
     std::lock_guard<std::mutex> lock(s_lateHookMutex);
 
     // Only try once, a failing transaction shouldn't be retried every frame
-    if (s_lateHooksInstalled)
+    if (s_lateHooksInstalled.load(std::memory_order_relaxed))
         return;
 
-    s_lateHooksInstalled = true;
+    s_lateHooksInstalled.store(true, std::memory_order_release);
 
     ID3D12GraphicsCommandList* realCL = nullptr;
     if (!Util::CheckForRealObject(__FUNCTION__, commandList, (IUnknown**) &realCL))
@@ -1787,22 +1794,15 @@ static ULONG D3D12DeviceRelease(IUnknown* device, PFN_Release original)
         original(device);
     }
 
-    if (State::Instance().currentD3D12Device == device)
-    {
-        device->AddRef();
-        auto refCount = original(device);
-
-        if (refCount == 1)
-        {
-            LOG_DEBUG("Set State::Instance().currentD3D12Device = nullptr, was: {:X}", (size_t) device);
-            State::Instance().currentD3D12Device = nullptr;
-        }
-    }
-
     auto result = original(device);
 
     if (result == 0)
     {
+        if (State::Instance().currentD3D12Device == device)
+        {
+            LOG_DEBUG("Set State::Instance().currentD3D12Device = nullptr, was: {:X}", (size_t) device);
+            State::Instance().currentD3D12Device = nullptr;
+        }
         State::Instance().RemoveD3D12Device(device);
         ReflexHooks::deviceDestroyed(device);
         FSR2Dx12DeviceDestroyed(device);
@@ -2197,6 +2197,14 @@ static void hkCreateSampler(ID3D12Device* device, const D3D12_SAMPLER_DESC* pDes
     if (pDesc == nullptr || device == nullptr)
         return;
 
+    if (!SamplerOverrides::HasOverrides())
+    {
+        inCreateSampler = true;
+        o_CreateSampler(device, pDesc, DestDescriptor);
+        inCreateSampler = false;
+        return;
+    }
+
     D3D12_SAMPLER_DESC newDesc = *pDesc;
     SamplerOverrides::Apply(newDesc);
 
@@ -2213,7 +2221,7 @@ static void hkCreateSampler2(ID3D12Device11* device, const D3D12_SAMPLER_DESC2* 
         return;
 
     // Called by the runtime's CreateSampler, overrides are already applied
-    if (inCreateSampler)
+    if (inCreateSampler || !SamplerOverrides::HasOverrides())
         return o_CreateSampler2(device, pDesc, DestDescriptor);
 
     D3D12_SAMPLER_DESC2 newDesc = *pDesc;

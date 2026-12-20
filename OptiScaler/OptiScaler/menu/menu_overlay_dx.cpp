@@ -59,7 +59,7 @@ static bool _d3d12Captured = false;
 static bool _showRenderImGuiDebugOnce = true;
 
 static IID streamlineRiid {};
-static bool CheckForRealObject(std::string functionName, IUnknown* pObject, IUnknown** ppRealObject)
+static bool CheckForRealObject(std::string_view functionName, IUnknown* pObject, IUnknown** ppRealObject)
 {
     if (streamlineRiid.Data1 == 0)
     {

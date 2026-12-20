@@ -94,6 +94,11 @@ template <typename TFilter> inline void ApplyAnisotropy(TFilter& filter, UINT& m
     maxAnisotropy = Config::Instance()->AnisotropyOverride.value();
 }
 
+inline bool HasOverrides()
+{
+    return Config::Instance()->MipmapBiasOverride.has_value() || Config::Instance()->AnisotropyOverride.has_value();
+}
+
 template <typename TDesc> inline void Apply(TDesc& desc, bool staticSampler = false)
 {
     const bool anisotropic =

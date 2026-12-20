@@ -247,7 +247,21 @@ static bool FromFGOutput(void* returnAddress)
         return true;
 
     auto& state = State::Instance();
-    return state.optiSlInterposer != nullptr && state.IsOptiStreamlineModule(Util::GetCallerModule(returnAddress));
+    if (state.optiSlInterposer == nullptr)
+        return false;
+
+    thread_local void* lastRetAddr = nullptr;
+    thread_local HMODULE lastInterposer = nullptr;
+    thread_local bool lastResult = false;
+
+    if (returnAddress == lastRetAddr && state.optiSlInterposer == lastInterposer)
+        return lastResult;
+
+    const bool result = state.IsOptiStreamlineModule(Util::GetCallerModule(returnAddress));
+    lastRetAddr = returnAddress;
+    lastInterposer = state.optiSlInterposer;
+    lastResult = result;
+    return result;
 }
 
 static FgPresentMode ToFgPresentMode(VkPresentModeKHR mode)
@@ -535,10 +549,15 @@ static VkResult hkvkWaitForPresent2KHR(VkDevice device, VkSwapchainKHR swapchain
 static bool IsDxgiBackedCaller(void* returnAddress)
 {
     // dxvk and vkd3d-proton present from their own threads
+    thread_local void* lastRetAddr = nullptr;
     thread_local HMODULE lastModule = nullptr;
     thread_local bool lastResult = false;
 
+    if (returnAddress != nullptr && returnAddress == lastRetAddr)
+        return lastResult;
+
     auto module = Util::GetCallerModule(returnAddress);
+    lastRetAddr = returnAddress;
 
     if (module == nullptr || module == dllModule)
         return false;

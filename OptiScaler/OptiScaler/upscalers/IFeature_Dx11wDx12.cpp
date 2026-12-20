@@ -278,15 +278,24 @@ bool IFeature_Dx11wDx12::Evaluate(ID3D11DeviceContext* InDeviceContext, NVSDK_NG
     if (!IsInited())
         return false;
 
-    ID3D11DeviceContext4* dc;
-    auto result = InDeviceContext->QueryInterface(IID_PPV_ARGS(&dc));
-
+    ID3D11DeviceContext4* dc = nullptr;
+    bool needReleaseDc = false;
     ScopedGpuTime_Dx11 scopedGpuTime(UpscalerTime.get(), InDeviceContext);
 
-    if (result != S_OK)
+    if (static_cast<ID3D11DeviceContext*>(InDeviceContext) == static_cast<ID3D11DeviceContext*>(Dx11DeviceContext) &&
+        Dx11DeviceContext != nullptr)
     {
-        LOG_ERROR("QueryInterface error: {0:x}", result);
-        return false;
+        dc = Dx11DeviceContext;
+    }
+    else
+    {
+        auto result = InDeviceContext->QueryInterface(IID_PPV_ARGS(&dc));
+        if (result != S_OK)
+        {
+            LOG_ERROR("QueryInterface error: {0:x}", result);
+            return false;
+        }
+        needReleaseDc = true;
     }
 
     if (dc != Dx11DeviceContext)
@@ -298,13 +307,13 @@ bool IFeature_Dx11wDx12::Evaluate(ID3D11DeviceContext* InDeviceContext, NVSDK_NG
         if (!CreateD3D12Objects())
         {
             LOG_ERROR("Failed to recreate Dx11wDx12 D3D12 objects after context change");
-            if (dc != nullptr)
+            if (needReleaseDc && dc != nullptr)
                 dc->Release();
             return false;
         }
     }
 
-    if (dc != nullptr)
+    if (needReleaseDc && dc != nullptr)
         dc->Release();
 
     const auto commandFrame = (UINT) (_frameCount % DX11WDX12_COMMAND_BUFFER_COUNT);

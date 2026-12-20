@@ -49,22 +49,15 @@ static HRESULT hkCreateSamplerState(ID3D11Device* This, const D3D11_SAMPLER_DESC
 
 static ULONG D3D11DeviceRelease(IUnknown* device, PFN_Release original)
 {
-    if (State::Instance().currentD3D11Device == device)
-    {
-        device->AddRef();
-        auto refCount = original(device);
-
-        if (refCount == 1)
-        {
-            LOG_DEBUG("Set State::Instance().currentD3D11Device = nullptr, was: {:X}", (size_t) device);
-            State::Instance().currentD3D11Device = nullptr;
-        }
-    }
-
     auto result = original(device);
 
     if (result == 0)
     {
+        if (State::Instance().currentD3D11Device == device)
+        {
+            LOG_DEBUG("Set State::Instance().currentD3D11Device = nullptr, was: {:X}", (size_t) device);
+            State::Instance().currentD3D11Device = nullptr;
+        }
         State::Instance().RemoveD3D11Device(device);
         ReflexHooks::deviceDestroyed(device);
         FSR2Dx11DeviceDestroyed(device);
@@ -543,6 +536,9 @@ static HRESULT hkCreateSamplerState(ID3D11Device* This, const D3D11_SAMPLER_DESC
         return E_INVALIDARG;
 
     LOG_FUNC();
+
+    if (!SamplerOverrides::HasOverrides())
+        return o_CreateSamplerState(This, pSamplerDesc, ppSamplerState);
 
     D3D11_SAMPLER_DESC newDesc = *pSamplerDesc;
     SamplerOverrides::Apply(newDesc);

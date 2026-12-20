@@ -3,6 +3,7 @@
 
 #include <State.h>
 
+#include <atomic>
 #include <mutex>
 #include <vector>
 
@@ -24,7 +25,8 @@ struct Entry
 
 std::mutex mutex;
 std::vector<Entry> entries;
-uint64_t presentCounter = 0;
+std::atomic<bool> hasEntries { false };
+std::atomic<uint64_t> presentCounter { 0 };
 } // namespace
 
 void DeferredRelease::Enqueue(std::function<void()> destroy, uint64_t owner)
@@ -37,7 +39,9 @@ void DeferredRelease::Enqueue(std::function<void()> destroy, uint64_t owner)
         return;
 
     std::lock_guard lock(mutex);
-    entries.push_back({ std::move(destroy), owner, presentCounter, std::chrono::steady_clock::now() });
+    entries.push_back({ std::move(destroy), owner, presentCounter.load(std::memory_order_relaxed),
+                        std::chrono::steady_clock::now() });
+    hasEntries.store(true, std::memory_order_release);
 }
 
 void DeferredRelease::DropOwnersExcept(const std::unordered_set<uint64_t>& keep)
@@ -92,24 +96,31 @@ static void ReleaseReady(bool present)
     if (State::Instance().isShuttingDown)
         return;
 
+    if (present)
+        presentCounter.fetch_add(1, std::memory_order_relaxed);
+
+    if (!hasEntries.load(std::memory_order_acquire))
+        return;
+
     std::vector<std::function<void()>> ready;
 
     {
         std::lock_guard lock(mutex);
 
-        if (present)
-            presentCounter++;
-
         if (entries.empty())
+        {
+            hasEntries.store(false, std::memory_order_release);
             return;
+        }
 
+        const uint64_t curPresent = presentCounter.load(std::memory_order_relaxed);
         const auto now = std::chrono::steady_clock::now();
 
         std::erase_if(entries,
                       [&](Entry& entry)
                       {
                           const auto age = now - entry.time;
-                          const bool presentsPassed = presentCounter - entry.present >= MinPresents && age >= MinAge;
+                          const bool presentsPassed = curPresent - entry.present >= MinPresents && age >= MinAge;
 
                           // Presents are only counted when the swapchain is hooked
                           if (!presentsPassed && age < FallbackAge)
@@ -118,6 +129,9 @@ static void ReleaseReady(bool present)
                           ready.push_back(std::move(entry.destroy));
                           return true;
                       });
+
+        if (entries.empty())
+            hasEntries.store(false, std::memory_order_release);
     }
 
     for (auto& destroy : ready)

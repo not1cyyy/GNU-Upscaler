@@ -51,8 +51,8 @@ bool Menu_Dx12::Render(ID3D12GraphicsCommandList* pCmdList, ID3D12Resource* outT
 
     frameCounter++;
 
-    // if (!IsVisible())
-    //	return true;
+    if (_dx12Init && !MenuCommon::PrepareFrame())
+        return true;
 
     auto outDesc = outTexture->GetDesc();
 
@@ -95,8 +95,6 @@ bool Menu_Dx12::Render(ID3D12GraphicsCommandList* pCmdList, ID3D12Resource* outT
 
     if (!_dx12Init)
         return false;
-
-    frameCounter++;
 
     auto backbuf = frameCounter % 2;
 

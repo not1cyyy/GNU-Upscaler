@@ -413,7 +413,7 @@ bool InitThumbnails(ID3D12Device* device, D3D12_COMMAND_LIST_TYPE type)
 // Reads every finished thumbnail, in order, and records its difference from the one before.
 void Harvest(LONGLONG now)
 {
-    std::vector<float> current(kThumbW * kThumbH);
+    static std::vector<float> current;
 
     // The slots in flight are a run starting at g_harvest, in the order they were submitted. (Comparing g_harvest
     // with g_next cannot tell a full ring from an empty one: once all eight were in flight, nothing was read again.)
@@ -423,6 +423,9 @@ void Harvest(LONGLONG now)
 
         if (!s.pending || g_fence->GetCompletedValue() < s.fence)
             break;
+
+        if (current.size() != (size_t) kThumbW * kThumbH)
+            current.resize((size_t) kThumbW * kThumbH);
 
         {
             void* mapped = nullptr;

@@ -276,12 +276,33 @@ FARPROC WINAPI KernelHooks::hk_KB_GetProcAddress(HMODULE hModule, LPCSTR lpProcN
     return o_KB_GetProcAddress(hModule, lpProcName);
 }
 
+static bool EndsWithNvngxDllW(LPCWSTR lpFileName)
+{
+    if (lpFileName == nullptr)
+        return false;
+
+    constexpr std::wstring_view suffix = L"nvngx.dll";
+    const std::wstring_view sv(lpFileName);
+    if (sv.size() < suffix.size())
+        return false;
+
+    const size_t offset = sv.size() - suffix.size();
+    for (size_t i = 0; i < suffix.size(); ++i)
+    {
+        if (std::towlower(sv[offset + i]) != suffix[i])
+            return false;
+    }
+
+    return true;
+}
+
 VALIDATE_HOOK(hk_K32_GetFileAttributesW, Kernel32Proxy::PFN_GetFileAttributesW)
 DWORD WINAPI KernelHooks::hk_K32_GetFileAttributesW(LPCWSTR lpFileName)
 {
     if (!State::Instance().nvngxExists && State::Instance().nvngxReplacement.has_value() &&
         (Config::Instance()->DxgiSpoofing.value_or_default() ||
-         Config::Instance()->StreamlineSpoofing.value_or_default()))
+         Config::Instance()->StreamlineSpoofing.value_or_default()) &&
+        EndsWithNvngxDllW(lpFileName))
     {
         auto path = wstring_to_string(std::wstring(lpFileName));
         to_lower_in_place(path);
@@ -304,7 +325,8 @@ HANDLE WINAPI KernelHooks::hk_K32_CreateFileW(LPCWSTR lpFileName, DWORD dwDesire
 {
     if (!State::Instance().nvngxExists && State::Instance().nvngxReplacement.has_value() &&
         (Config::Instance()->DxgiSpoofing.value_or_default() ||
-         Config::Instance()->StreamlineSpoofing.value_or_default()))
+         Config::Instance()->StreamlineSpoofing.value_or_default()) &&
+        EndsWithNvngxDllW(lpFileName))
     {
         auto path = wstring_to_string(std::wstring(lpFileName));
         to_lower_in_place(path);

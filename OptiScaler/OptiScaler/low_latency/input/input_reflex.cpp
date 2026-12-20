@@ -16,8 +16,21 @@ bool InputReflex::FromOptiScaler(void* returnAddress)
         return true;
 
     auto& state = State::Instance();
+    if (state.optiSlInterposer == nullptr)
+        return false;
 
-    return state.optiSlInterposer != nullptr && state.IsOptiStreamlineModule(Util::GetCallerModule(returnAddress));
+    thread_local void* lastRetAddr = nullptr;
+    thread_local HMODULE lastInterposer = nullptr;
+    thread_local bool lastResult = false;
+
+    if (returnAddress == lastRetAddr && state.optiSlInterposer == lastInterposer)
+        return lastResult;
+
+    const bool result = state.IsOptiStreamlineModule(Util::GetCallerModule(returnAddress));
+    lastRetAddr = returnAddress;
+    lastInterposer = state.optiSlInterposer;
+    lastResult = result;
+    return result;
 }
 
 // With NVIDIA's nvapi OptiScaler's Streamline reaches the driver, with fakenvapi it's the OptiScaler input

@@ -441,6 +441,9 @@ struct HeapInfo : public std::enable_shared_from_this<HeapInfo>
         if (!GetCpuIndex(cpuHandle, index))
             return;
 
+        if (info[index].buffer == nullptr)
+            return;
+
         std::unique_lock lock(GetDescriptorLock(index));
         if (!active.load(std::memory_order_acquire))
             return;
@@ -457,6 +460,9 @@ struct HeapInfo : public std::enable_shared_from_this<HeapInfo>
         if (!GetGpuIndex(gpuHandle, index))
             return;
 
+        if (info[index].buffer == nullptr)
+            return;
+
         std::unique_lock lock(GetDescriptorLock(index));
         if (!active.load(std::memory_order_acquire))
             return;
@@ -467,6 +473,9 @@ struct HeapInfo : public std::enable_shared_from_this<HeapInfo>
     void ClearSlotIfMatches(UINT index, ID3D12Resource* resource)
     {
         if (!active.load(std::memory_order_acquire) || index >= numDescriptors)
+            return;
+
+        if (info[index].buffer != resource)
             return;
 
         std::unique_lock lock(GetDescriptorLock(index));

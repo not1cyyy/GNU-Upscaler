@@ -225,6 +225,7 @@ std::array<std::atomic<uintptr_t>, kMaxWaitables> g_waitables {};
 std::atomic<uint32_t> g_waitableWriteIdx { 0 };
 std::atomic<bool> g_hasWaitables { false };
 std::atomic<bool> g_frontEdgeJitActive { false };
+std::atomic<bool> g_pacerActive { false };
 
 // Leaf lock: never acquires g_pacerMutex
 std::mutex g_pllMutex;
@@ -1689,12 +1690,16 @@ void FrameLimit::prePresent(bool fgActive)
     if (intervalNs == 0)
     {
         g_frontEdgeJitActive.store(false, std::memory_order_relaxed);
+        if (!g_pacerActive.exchange(false, std::memory_order_acq_rel))
+            return;
+
         SyncPacerThreadPriority(false);
         std::scoped_lock lock(g_pacerMutex);
         ResetPacer(g_pacer);
         return;
     }
 
+    g_pacerActive.store(true, std::memory_order_release);
     SyncPacerThreadPriority(Config::Instance()->FramerateLimitPriorityBoost.value_or_default());
 
     g_activeIntervalNs.store(intervalNs, std::memory_order_relaxed);
@@ -1773,6 +1778,9 @@ void FrameLimit::postPresent(bool fgActive)
     if (intervalNs == 0)
     {
         g_frontEdgeJitActive.store(false, std::memory_order_relaxed);
+        if (!g_pacerActive.exchange(false, std::memory_order_acq_rel))
+            return;
+
         SyncPacerThreadPriority(false);
         std::scoped_lock lock(g_pacerMutex);
         ResetPacer(g_pacer);
@@ -1780,6 +1788,7 @@ void FrameLimit::postPresent(bool fgActive)
         return;
     }
 
+    g_pacerActive.store(true, std::memory_order_release);
     SyncPacerThreadPriority(Config::Instance()->FramerateLimitPriorityBoost.value_or_default());
 
     g_activeIntervalNs.store(intervalNs, std::memory_order_relaxed);

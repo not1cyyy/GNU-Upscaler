@@ -380,7 +380,8 @@ bool IFeature_Dx12::Evaluate(ID3D12GraphicsCommandList* InCommandList, NVSDK_NGX
     getRes(NVSDK_NGX_Parameter_TransparencyMask, &paramTransparencyMask);
     getRes(NVSDK_NGX_Parameter_ExposureTexture, &paramExposure);
 
-    if (Config::Instance()->NeuralLookUseGBuffers.value_or_default())
+    if (Config::Instance()->NeuralLookEnabled.value_or_default() &&
+        Config::Instance()->NeuralLookUseGBuffers.value_or_default())
     {
         getRes(NVSDK_NGX_Parameter_GBuffer_Normals, &paramGBufferNormals);
         getRes(NVSDK_NGX_Parameter_GBuffer_DiffuseAlbedo, &paramGBufferAlbedo);

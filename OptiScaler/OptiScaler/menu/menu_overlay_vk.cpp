@@ -707,14 +707,28 @@ bool MenuOverlayVk::QueuePresent(VkQueue queue, VkPresentInfoKHR* pPresentInfo)
 
         // With DLSSG the present comes from Streamline's thread, while the game's queue
         // can be waiting on that thread. Using the presenting queue avoids a deadlock.
+        static VkQueue s_lastPresentQueue = VK_NULL_HANDLE;
+        static VkQueue s_lastBaseQueue = VK_NULL_HANDLE;
+        static VkQueue s_lastMenuQueue = VK_NULL_HANDLE;
+
         VkQueue menuQueue = _ImVulkan_Info.Queue;
+        if (queue == s_lastPresentQueue && _ImVulkan_Info.Queue == s_lastBaseQueue && s_lastMenuQueue != VK_NULL_HANDLE)
         {
-            std::lock_guard lock(_queueFamiliesMutex);
-            if (auto it = _queueFamilies.find(queue);
-                it != _queueFamilies.end() && it->second == _ImVulkan_Info.QueueFamily)
+            menuQueue = s_lastMenuQueue;
+        }
+        else
+        {
             {
-                menuQueue = queue;
+                std::lock_guard lock(_queueFamiliesMutex);
+                if (auto it = _queueFamilies.find(queue);
+                    it != _queueFamilies.end() && it->second == _ImVulkan_Info.QueueFamily)
+                {
+                    menuQueue = queue;
+                }
             }
+            s_lastPresentQueue = queue;
+            s_lastBaseQueue = _ImVulkan_Info.Queue;
+            s_lastMenuQueue = menuQueue;
         }
 
         ImGui_ImplVulkan_SetQueue(menuQueue);
@@ -782,7 +796,7 @@ bool MenuOverlayVk::QueuePresent(VkQueue queue, VkPresentInfoKHR* pPresentInfo)
                 info.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
                 info.renderPass = _vkRenderPass;
                 info.framebuffer = fd->Framebuffer;
-                info.renderArea.extent = _scExtent;
+                info.renderArea = unormTarget ? menuRect : VkRect2D { { 0, 0 }, _scExtent };
                 vkCmdBeginRenderPass(fd->CommandBuffer, &info, VK_SUBPASS_CONTENTS_INLINE);
             }
 
@@ -807,16 +821,32 @@ bool MenuOverlayVk::QueuePresent(VkQueue queue, VkPresentInfoKHR* pPresentInfo)
 
             // Submit queue and semaphores
             LOG_DEBUG("waitSemaphoreCount: {0}", pPresentInfo->waitSemaphoreCount);
-            // Blur copies the image with a transfer, so everything has to wait for the game
-            std::vector<VkPipelineStageFlags> waitStages(
-                pPresentInfo->waitSemaphoreCount,
-                blurMenu || unormTarget ? VK_PIPELINE_STAGE_ALL_COMMANDS_BIT : VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+            // Narrow wait stage to the actual work recorded (compute blur, transfer copy, or color attachment output)
+            VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+            if (unormTarget)
+                waitStage = VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+            if (blurMenu)
+                waitStage |= VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
+
+            VkPipelineStageFlags stackWaitStages[8] {};
+            std::vector<VkPipelineStageFlags> heapWaitStages;
+            VkPipelineStageFlags* waitStagesPtr = stackWaitStages;
+            if (pPresentInfo->waitSemaphoreCount > 8)
+            {
+                heapWaitStages.assign(pPresentInfo->waitSemaphoreCount, waitStage);
+                waitStagesPtr = heapWaitStages.data();
+            }
+            else
+            {
+                for (uint32_t wi = 0; wi < pPresentInfo->waitSemaphoreCount; ++wi)
+                    stackWaitStages[wi] = waitStage;
+            }
 
             VkSubmitInfo submit_info = {};
             submit_info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
             submit_info.commandBufferCount = 1;
             submit_info.pCommandBuffers = &fd->CommandBuffer;
-            submit_info.pWaitDstStageMask = waitStages.data();
+            submit_info.pWaitDstStageMask = waitStagesPtr;
             submit_info.waitSemaphoreCount = pPresentInfo->waitSemaphoreCount;
             submit_info.pWaitSemaphores = pPresentInfo->pWaitSemaphores;
             submit_info.signalSemaphoreCount = 1;

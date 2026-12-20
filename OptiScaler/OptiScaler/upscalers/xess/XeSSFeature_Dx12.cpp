@@ -1,5 +1,6 @@
 #include <pch.h>
 #include <Config.h>
+#include <limits>
 
 #include "XeSSFeature_Dx12.h"
 
@@ -68,7 +69,6 @@ bool XeSSFeatureDx12::EvaluateInternal(ID3D12GraphicsCommandList* InCommandList,
     if (paramColor)
     {
         LOG_DEBUG("Color exist..");
-        paramColor->SetName(L"paramColor");
 
         if (std::optional<int32_t> barrier = Config::Instance()->ColorResourceBarrier; barrier.has_value())
         {
@@ -97,7 +97,6 @@ bool XeSSFeatureDx12::EvaluateInternal(ID3D12GraphicsCommandList* InCommandList,
     if (params.pVelocityTexture)
     {
         LOG_DEBUG("MotionVectors exist..");
-        params.pVelocityTexture->SetName(L"pVelocityTexture");
 
         if (std::optional<int32_t> barrier = Config::Instance()->MVResourceBarrier; barrier.has_value())
         {
@@ -126,7 +125,6 @@ bool XeSSFeatureDx12::EvaluateInternal(ID3D12GraphicsCommandList* InCommandList,
     if (paramOutput)
     {
         LOG_DEBUG("Output exist..");
-        paramOutput->SetName(L"paramOutput");
 
         params.pOutputTexture = paramOutput;
     }
@@ -144,7 +142,6 @@ bool XeSSFeatureDx12::EvaluateInternal(ID3D12GraphicsCommandList* InCommandList,
         if (params.pDepthTexture)
         {
             LOG_DEBUG("Depth exist..");
-            params.pDepthTexture->SetName(L"params.pDepthTexture");
 
             if (std::optional<int32_t> barrier = Config::Instance()->DepthResourceBarrier; barrier.has_value())
                 ForwardBarrier(InCommandList, params.pDepthTexture, (D3D12_RESOURCE_STATES) barrier.value(),
@@ -265,12 +262,23 @@ bool XeSSFeatureDx12::EvaluateInternal(ID3D12GraphicsCommandList* InCommandList,
     if (InParameters->Get(NVSDK_NGX_Parameter_MV_Scale_X, &MVScaleX) == NVSDK_NGX_Result_Success &&
         InParameters->Get(NVSDK_NGX_Parameter_MV_Scale_Y, &MVScaleY) == NVSDK_NGX_Result_Success)
     {
-        xessResult = XeSSProxy::SetVelocityScale()(_xessContext, MVScaleX, MVScaleY);
+        static xess_context_handle_t s_lastVelCtx = nullptr;
+        static float s_lastVelScaleX = std::numeric_limits<float>::quiet_NaN();
+        static float s_lastVelScaleY = std::numeric_limits<float>::quiet_NaN();
 
-        if (xessResult != XESS_RESULT_SUCCESS)
+        if (_xessContext != s_lastVelCtx || MVScaleX != s_lastVelScaleX || MVScaleY != s_lastVelScaleY)
         {
-            LOG_ERROR("xessSetVelocityScale: {0}", ResultToString(xessResult));
-            return false;
+            xessResult = XeSSProxy::SetVelocityScale()(_xessContext, MVScaleX, MVScaleY);
+
+            if (xessResult != XESS_RESULT_SUCCESS)
+            {
+                LOG_ERROR("xessSetVelocityScale: {0}", ResultToString(xessResult));
+                return false;
+            }
+
+            s_lastVelCtx = _xessContext;
+            s_lastVelScaleX = MVScaleX;
+            s_lastVelScaleY = MVScaleY;
         }
     }
     else

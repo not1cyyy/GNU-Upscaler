@@ -6,6 +6,7 @@
 #include <Util.h>
 #include <hooks/D3D12_Hooks.h>
 
+#include <atomic>
 #include <menu/menu_overlay_dx.h>
 
 #include <algorithm>
@@ -555,10 +556,13 @@ static bool IsDescriptorEnabled(ResourceType type)
     }
 }
 
+static std::atomic<bool> g_hudfixActiveFast { false };
+
 bool ResTrack_Dx12::IsHudFixActive()
 {
     if (!Config::Instance()->IsFGEnabled() || !Config::Instance()->FGHUDFix.value_or_default())
     {
+        g_hudfixActiveFast.store(false, std::memory_order_relaxed);
         LOG_TRACK("!Config::Instance()->IsFGEnabled() || !Config::Instance()->FGHUDFix.value_or_default()");
         return false;
     }
@@ -566,6 +570,7 @@ bool ResTrack_Dx12::IsHudFixActive()
     if (State::Instance().currentFG == nullptr || State::Instance().currentFeature == nullptr ||
         State::Instance().fgChanged)
     {
+        g_hudfixActiveFast.store(false, std::memory_order_relaxed);
         LOG_TRACK("State::Instance().currentFG == nullptr || State::Instance().currentFeature == nullptr || "
                   "State::Instance().fgChanged");
         return false;
@@ -573,28 +578,33 @@ bool ResTrack_Dx12::IsHudFixActive()
 
     if (!State::Instance().currentFG->IsActive())
     {
+        g_hudfixActiveFast.store(false, std::memory_order_relaxed);
         LOG_TRACK("!State::Instance().currentFG->IsActive()");
         return false;
     }
 
     if (!_presentDone)
     {
+        g_hudfixActiveFast.store(false, std::memory_order_relaxed);
         LOG_TRACK("!_presentDone");
         return false;
     }
 
     if (Hudfix_Dx12::SkipHudlessChecks())
     {
+        g_hudfixActiveFast.store(false, std::memory_order_relaxed);
         LOG_TRACK("!Hudfix_Dx12::SkipHudlessChecks()");
         return false;
     }
 
     if (!Hudfix_Dx12::IsResourceCheckActive())
     {
+        g_hudfixActiveFast.store(false, std::memory_order_relaxed);
         // LOG_TRACK("!Hudfix_Dx12::IsResourceCheckActive()");
         return false;
     }
 
+    g_hudfixActiveFast.store(true, std::memory_order_relaxed);
     return true;
 }
 
@@ -616,6 +626,9 @@ void ResTrack_Dx12::hkCreateRenderTargetView(ID3D12Device* This, ID3D12Resource*
     }
 
     o_CreateRenderTargetView(This, pResource, pDesc, DestDescriptor);
+
+    if (!g_hudfixActiveFast.load(std::memory_order_relaxed) && !Config::Instance()->FGAlwaysTrackHeaps.value_or_default())
+        return;
 
     ResourceInfo resInfo {};
     if (pResource == nullptr || !CheckResource(pResource, &resInfo))
@@ -659,6 +672,9 @@ void ResTrack_Dx12::hkCreateShaderResourceView(ID3D12Device* This, ID3D12Resourc
 
     o_CreateShaderResourceView(This, pResource, pDesc, DestDescriptor);
 
+    if (!g_hudfixActiveFast.load(std::memory_order_relaxed) && !Config::Instance()->FGAlwaysTrackHeaps.value_or_default())
+        return;
+
     ResourceInfo resInfo {};
     if (pResource == nullptr || !CheckResource(pResource, &resInfo))
     {
@@ -701,6 +717,9 @@ void ResTrack_Dx12::hkCreateUnorderedAccessView(ID3D12Device* This, ID3D12Resour
     }
 
     o_CreateUnorderedAccessView(This, pResource, pCounterResource, pDesc, DestDescriptor);
+
+    if (!g_hudfixActiveFast.load(std::memory_order_relaxed) && !Config::Instance()->FGAlwaysTrackHeaps.value_or_default())
+        return;
 
     ResourceInfo resInfo {};
     if (pResource == nullptr || !CheckResource(pResource, &resInfo))
@@ -1410,6 +1429,9 @@ void __stdcall ResTrack_Dx12::CommandListDestroyed(void* data)
 void ResTrack_Dx12::OnSetDescriptorHeaps(ID3D12GraphicsCommandList* commandList, UINT numDescriptorHeaps,
                                          ID3D12DescriptorHeap* const* descriptorHeaps)
 {
+    if (!g_hudfixActiveFast.load(std::memory_order_relaxed) && !IsBindingTrackingEnabled())
+        return;
+
     auto* state = GetOrCreateBindingState(commandList);
     if (state == nullptr)
         return;
@@ -1467,6 +1489,9 @@ void ResTrack_Dx12::OnSetDescriptorHeaps(ID3D12GraphicsCommandList* commandList,
 void ResTrack_Dx12::OnSetGraphicsRootSignature(ID3D12GraphicsCommandList* commandList,
                                                ID3D12RootSignature* rootSignature)
 {
+    if (!g_hudfixActiveFast.load(std::memory_order_relaxed) && !IsBindingTrackingEnabled())
+        return;
+
     auto* state = GetOrCreateBindingState(commandList);
     if (state == nullptr)
         return;
@@ -1482,6 +1507,9 @@ void ResTrack_Dx12::OnSetGraphicsRootSignature(ID3D12GraphicsCommandList* comman
 void ResTrack_Dx12::OnSetComputeRootSignature(ID3D12GraphicsCommandList* commandList,
                                               ID3D12RootSignature* rootSignature)
 {
+    if (!g_hudfixActiveFast.load(std::memory_order_relaxed) && !IsBindingTrackingEnabled())
+        return;
+
     auto* state = GetOrCreateBindingState(commandList);
     if (state == nullptr)
         return;
@@ -2235,8 +2263,10 @@ void ResTrack_Dx12::hkDrawInstanced(ID3D12GraphicsCommandList* This, UINT Vertex
 
     LOG_TRACK("CmdList: {:X}", (size_t) This);
 
-    if (!Config::Instance()->FGHudfixDisableDI.value_or_default() &&
-        ProcessGraphicsBindings(This, CaptureInfo::DrawInstanced))
+    if (Config::Instance()->FGHudfixDisableDI.value_or_default())
+        return;
+
+    if (ProcessGraphicsBindings(This, CaptureInfo::DrawInstanced))
         return;
 
     auto fIndex = Hudfix_Dx12::ActivePresentFrame() % BUFFER_COUNT;
@@ -2348,8 +2378,10 @@ void ResTrack_Dx12::hkDrawIndexedInstanced(ID3D12GraphicsCommandList* This, UINT
 
     LOG_TRACK("CmdList: {:X}", (size_t) This);
 
-    if (!Config::Instance()->FGHudfixDisableDII.value_or_default() &&
-        ProcessGraphicsBindings(This, CaptureInfo::DrawIndexedInstanced))
+    if (Config::Instance()->FGHudfixDisableDII.value_or_default())
+        return;
+
+    if (ProcessGraphicsBindings(This, CaptureInfo::DrawIndexedInstanced))
         return;
 
     auto fIndex = Hudfix_Dx12::ActivePresentFrame() % BUFFER_COUNT;
@@ -2458,8 +2490,10 @@ void ResTrack_Dx12::hkDispatch(ID3D12GraphicsCommandList* This, UINT ThreadGroup
 
     LOG_TRACK("CmdList: {:X}", (size_t) This);
 
-    if (!Config::Instance()->FGHudfixDisableDispatch.value_or_default() &&
-        ProcessComputeBindings(This, CaptureInfo::Dispatch))
+    if (Config::Instance()->FGHudfixDisableDispatch.value_or_default())
+        return;
+
+    if (ProcessComputeBindings(This, CaptureInfo::Dispatch))
         return;
 
     auto fIndex = Hudfix_Dx12::ActivePresentFrame() % BUFFER_COUNT;

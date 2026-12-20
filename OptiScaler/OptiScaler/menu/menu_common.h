@@ -229,6 +229,7 @@ class MenuCommon
 
     struct RenderMenuContext;
     static std::unique_ptr<RenderMenuContext> _preparedMenuCtx;
+    static std::unique_ptr<RenderMenuContext> _menuCtxPool;
 
     // RenderMenu orchestration helpers. These keep the public RenderMenu() flow short
     // while preserving the original ImGui layout and draw order.

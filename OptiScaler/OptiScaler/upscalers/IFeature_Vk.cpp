@@ -100,7 +100,8 @@ bool IFeature_Vk::Evaluate(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Parameter* InP
     InParameters->Get(NVSDK_NGX_Parameter_TransparencyMask, (void**) &paramTransparencyMask);
     InParameters->Get(NVSDK_NGX_Parameter_ExposureTexture, (void**) &paramExposure);
 
-    if (Config::Instance()->NeuralLookUseGBuffers.value_or_default())
+    if (Config::Instance()->NeuralLookEnabled.value_or_default() &&
+        Config::Instance()->NeuralLookUseGBuffers.value_or_default())
     {
         InParameters->Get(NVSDK_NGX_Parameter_GBuffer_Normals, (void**) &paramGBufferNormals);
         if (InParameters->Get(NVSDK_NGX_Parameter_GBuffer_DiffuseAlbedo, (void**) &paramGBufferAlbedo) !=

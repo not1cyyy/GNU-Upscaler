@@ -184,34 +184,41 @@ NvAPI_Status LatencyFlex2::get_latency(NV_LATENCY_RESULT_PARAMS* latency_params)
     if (!lfx2->frame_reports(reports))
         return NVAPI_OK;
 
-    for (size_t i = 0; i < count; i++)
     {
-        auto& dst = dsts[i];
-        const auto& src = reports[i];
-
-        dst.frameID = game_frame_id(src.frame_id);
-
-        if (dst.frameID == 0)
+        std::scoped_lock lock(frame_id_mutex);
+        for (size_t i = 0; i < count; i++)
         {
-            std::memset(dsts, 0, sizeof(dsts));
-            break;
-        }
+            auto& dst = dsts[i];
+            const auto& src = reports[i];
 
-        dst.inputSampleTime = src.input_sample_time;
-        dst.simStartTime = src.sim_start_time;
-        dst.simEndTime = src.sim_end_time;
-        dst.renderSubmitStartTime = src.render_submit_start_time;
-        dst.renderSubmitEndTime = src.render_submit_end_time;
-        dst.presentStartTime = src.present_start_time;
-        dst.presentEndTime = src.present_end_time;
-        dst.driverStartTime = src.driver_start_time;
-        dst.driverEndTime = src.driver_end_time;
-        dst.osRenderQueueStartTime = src.os_render_queue_start_time;
-        dst.osRenderQueueEndTime = src.os_render_queue_end_time;
-        dst.gpuRenderStartTime = src.gpu_render_start_time;
-        dst.gpuRenderEndTime = src.gpu_render_end_time;
-        dst.gpuActiveRenderTimeUs = src.gpu_active_render_time_us;
-        dst.gpuFrameTimeUs = src.gpu_frame_time_us;
+            const uint64_t lfx2Id = src.frame_id;
+            if (lfx2Id == 0 || lfx2Id >= next_lfx2_frame_id || next_lfx2_frame_id - lfx2Id >= frame_id_window)
+                dst.frameID = 0;
+            else
+                dst.frameID = game_frame_ids[(lfx2Id - 1) % frame_id_window];
+
+            if (dst.frameID == 0)
+            {
+                std::memset(dsts, 0, sizeof(dsts));
+                break;
+            }
+
+            dst.inputSampleTime = src.input_sample_time;
+            dst.simStartTime = src.sim_start_time;
+            dst.simEndTime = src.sim_end_time;
+            dst.renderSubmitStartTime = src.render_submit_start_time;
+            dst.renderSubmitEndTime = src.render_submit_end_time;
+            dst.presentStartTime = src.present_start_time;
+            dst.presentEndTime = src.present_end_time;
+            dst.driverStartTime = src.driver_start_time;
+            dst.driverEndTime = src.driver_end_time;
+            dst.osRenderQueueStartTime = src.os_render_queue_start_time;
+            dst.osRenderQueueEndTime = src.os_render_queue_end_time;
+            dst.gpuRenderStartTime = src.gpu_render_start_time;
+            dst.gpuRenderEndTime = src.gpu_render_end_time;
+            dst.gpuActiveRenderTimeUs = src.gpu_active_render_time_us;
+            dst.gpuFrameTimeUs = src.gpu_frame_time_us;
+        }
     }
 
     return NVAPI_OK;
