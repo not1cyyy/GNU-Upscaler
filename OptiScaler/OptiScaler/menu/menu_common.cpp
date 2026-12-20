@@ -1239,22 +1239,25 @@ static std::string FormatFsrVersionLabel(std::string_view raw)
     return normalized;
 }
 
-static std::string FormatFsrDisplayLabel(const std::string& version, const std::vector<std::string>& siblings)
+template <typename Siblings>
+static std::string FormatFsrDisplayLabel(std::string_view version, const Siblings& siblings)
 {
+    const std::string versionStr(version);
     const std::string truncated = TruncateVersionToThreeSegments(version);
     bool collides = false;
 
     for (const auto& other : siblings)
     {
-        if (_stricmp(other.c_str(), version.c_str()) != 0 &&
-            _stricmp(TruncateVersionToThreeSegments(other).c_str(), truncated.c_str()) == 0)
+        const std::string otherStr(other);
+        if (_stricmp(otherStr.c_str(), versionStr.c_str()) != 0 &&
+            _stricmp(TruncateVersionToThreeSegments(otherStr).c_str(), truncated.c_str()) == 0)
         {
             collides = true;
             break;
         }
     }
 
-    return FormatFsrVersionLabel(collides ? version : truncated);
+    return FormatFsrVersionLabel(collides ? versionStr : truncated);
 }
 
 static std::string EnsureFsrPrefix(const std::string& label)
