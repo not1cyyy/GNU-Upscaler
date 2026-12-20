@@ -5,6 +5,7 @@
 #include <Windows.h>
 
 #include <array>
+#include <atomic>
 #include <bitset>
 #include <cstddef>
 #include <cstdint>
@@ -201,6 +202,11 @@ struct InputState
     DWORD InputProcessId = 0;
     DWORD InputThreadId = 0;
     DWORD CurrentProcessId = 0;
+
+    HWND LastForegroundHwnd = nullptr;
+    DWORD LastForegroundProcessId = 0;
+    DWORD LastForegroundThreadId = 0;
+    std::uint64_t LastValidationFrame = 0;
 
     int LastPressedKey = 0;
 
@@ -427,6 +433,7 @@ using DirectInputGetDeviceData_t = HRESULT(WINAPI*)(void*, DWORD, LPDIDEVICEOBJE
 using DirectInputDeviceRelease_t = ULONG(WINAPI*)(void*);
 
 extern InputState _state;
+extern std::atomic<bool> gBlockingActive;
 
 extern GetAsyncKeyState_t o_GetAsyncKeyState;
 extern GetKeyState_t o_GetKeyState;

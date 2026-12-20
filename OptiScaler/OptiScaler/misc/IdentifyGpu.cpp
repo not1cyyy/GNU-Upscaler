@@ -363,6 +363,13 @@ std::vector<GpuInformation> IdentifyGpu::getAllGpus()
     cache = checkGpuInfo();
     isFetching = false;
 
+    if (!cache.empty())
+    {
+        cachedDxgiIsDxvk.store(cache.front().dxgiIsDxvk, std::memory_order_relaxed);
+        cachedD3d12IsVkd3dProton.store(cache.front().d3d12IsVkd3dProton, std::memory_order_relaxed);
+        primarySummaryReady.store(true, std::memory_order_release);
+    }
+
     // TODO: try to reactivate DxgiSpoofing if was auto on Nvidia cards without DLSS
     return cache;
 }
@@ -385,13 +392,37 @@ GpuInformation IdentifyGpu::getPrimaryGpu()
         return gpu;
     }
 
+    {
+        std::scoped_lock lock(mutex);
+        if (!cache.empty() && cache.front().deviceId != VendorId::Invalid)
+            return cache.front();
+    }
+
     auto allGpus = getAllGpus();
     return !allGpus.empty() ? allGpus.front() : GpuInformation {};
 }
 
-bool IdentifyGpu::gameUsesDxvk() { return State::Instance().api == DX11 && getPrimaryGpu().dxgiIsDxvk; }
+bool IdentifyGpu::gameUsesDxvk()
+{
+    if (State::Instance().api != DX11)
+        return false;
 
-bool IdentifyGpu::gameUsesVkd3dProton() { return State::Instance().api == DX12 && getPrimaryGpu().d3d12IsVkd3dProton; }
+    if (primarySummaryReady.load(std::memory_order_acquire))
+        return cachedDxgiIsDxvk.load(std::memory_order_relaxed);
+
+    return getPrimaryGpu().dxgiIsDxvk;
+}
+
+bool IdentifyGpu::gameUsesVkd3dProton()
+{
+    if (State::Instance().api != DX12)
+        return false;
+
+    if (primarySummaryReady.load(std::memory_order_acquire))
+        return cachedD3d12IsVkd3dProton.load(std::memory_order_relaxed);
+
+    return getPrimaryGpu().d3d12IsVkd3dProton;
+}
 
 void IdentifyGpu::updateD3d12Capabilities(D3d12Proxy::PFN_D3D12CreateDevice o_D3D12CreateDevice)
 {
@@ -670,6 +701,13 @@ void IdentifyGpu::updateD3d12Capabilities(D3d12Proxy::PFN_D3D12CreateDevice o_D3
 
                 Config::Instance()->Fsr4GpuSupport = FSR4Support::INT8;
             }
+        }
+
+        if (!cache.empty())
+        {
+            cachedDxgiIsDxvk.store(cache.front().dxgiIsDxvk, std::memory_order_relaxed);
+            cachedD3d12IsVkd3dProton.store(cache.front().d3d12IsVkd3dProton, std::memory_order_relaxed);
+            primarySummaryReady.store(true, std::memory_order_release);
         }
     }
 

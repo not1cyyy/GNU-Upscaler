@@ -207,6 +207,12 @@ DWORD CallXInputGetState(XInputGetState_t original, DWORD userIndex, XINPUT_STAT
         return original(userIndex, state);
     }
 
+    if (!gBlockingActive.load(std::memory_order_relaxed))
+    {
+        ScopedHookBypass bypass;
+        return original(userIndex, state);
+    }
+
     bool shouldBlock = false;
 
     {
@@ -257,28 +263,38 @@ DWORD CallXInputGetState(XInputGetState_t original, DWORD userIndex, XINPUT_STAT
 
 void UpdateXInputIntegration()
 {
+    std::array<HMODULE, XInputModuleCount> modules {};
     for (std::size_t i = 0; i < XInputModuleCount; ++i)
     {
         // A mapped XInput DLL can still be inside loader initialization
-        HMODULE module = GetModuleHandleW(XInputModuleNames[i]);
+        modules[i] = GetModuleHandleW(XInputModuleNames[i]);
+    }
 
+    std::array<HMODULE, XInputModuleCount> toInstall {};
+
+    {
+        std::unique_lock lock(_state.Mutex);
+        for (std::size_t i = 0; i < XInputModuleCount; ++i)
         {
-            std::unique_lock lock(_state.Mutex);
             auto& hooks = XInputModules[i];
 
             // Unloaded, its hooks went with it and a reload is hooked again
-            if (hooks.Module != nullptr && hooks.Module != module)
+            if (hooks.Module != nullptr && hooks.Module != modules[i])
             {
                 LOG_INFO("XInput module unloaded module:{}", static_cast<void*>(hooks.Module));
                 hooks = {};
                 RefreshXInputHookStateLocked();
             }
 
-            if (hooks.Attempted || module == nullptr)
-                continue;
+            if (!hooks.Attempted && modules[i] != nullptr)
+                toInstall[i] = modules[i];
         }
+    }
 
-        InstallXInputModuleHooks(i, module);
+    for (std::size_t i = 0; i < XInputModuleCount; ++i)
+    {
+        if (toInstall[i] != nullptr)
+            InstallXInputModuleHooks(i, toInstall[i]);
     }
 }
 
@@ -378,6 +394,20 @@ template <std::size_t Module> DWORD WINAPI hkXInputGetStateEx(DWORD userIndex, X
 template <std::size_t Module>
 DWORD WINAPI hkXInputGetKeystroke(DWORD userIndex, DWORD reserved, PXINPUT_KEYSTROKE keystroke)
 {
+    if (!gBlockingActive.load(std::memory_order_relaxed))
+    {
+        const XInputGetKeystroke_t original = XInputModules[Module].GetKeystroke;
+        if (original == nullptr)
+        {
+            if (keystroke != nullptr)
+                *keystroke = {};
+            return ERROR_EMPTY;
+        }
+
+        ScopedHookBypass bypass;
+        return original(userIndex, reserved, keystroke);
+    }
+
     bool shouldBlock = false;
 
     {
@@ -473,6 +503,16 @@ DWORD WINAPI hkXInputGetKeystroke(DWORD userIndex, DWORD reserved, PXINPUT_KEYST
 
 template <std::size_t Module> DWORD WINAPI hkXInputSetState(DWORD userIndex, XINPUT_VIBRATION* vibration)
 {
+    if (!gBlockingActive.load(std::memory_order_relaxed))
+    {
+        const XInputSetState_t original = XInputModules[Module].SetState;
+        if (original == nullptr)
+            return ERROR_DEVICE_NOT_CONNECTED;
+
+        ScopedHookBypass bypass;
+        return original(userIndex, vibration);
+    }
+
     bool shouldBlock = false;
 
     {

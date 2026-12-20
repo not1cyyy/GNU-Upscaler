@@ -675,7 +675,15 @@ bool HandleRawInputLocked(HRAWINPUT rawInputHandle)
     if (size == 0)
         return false;
 
-    std::vector<BYTE> buffer(size);
+    alignas(RAWINPUT) BYTE stackBuf[128];
+    std::vector<BYTE> heapBuf;
+    BYTE* bufferData = stackBuf;
+
+    if (size > sizeof(stackBuf))
+    {
+        heapBuf.resize(size);
+        bufferData = heapBuf.data();
+    }
 
     UINT readSize = size;
 
@@ -683,7 +691,7 @@ bool HandleRawInputLocked(HRAWINPUT rawInputHandle)
         ScopedHookBypass bypass;
 
         const UINT readResult =
-            o_GetRawInputData(rawInputHandle, RID_INPUT, buffer.data(), &readSize, sizeof(RAWINPUTHEADER));
+            o_GetRawInputData(rawInputHandle, RID_INPUT, bufferData, &readSize, sizeof(RAWINPUTHEADER));
 
         if (readResult == static_cast<UINT>(-1))
             return false;
@@ -692,19 +700,23 @@ bool HandleRawInputLocked(HRAWINPUT rawInputHandle)
             return false;
     }
 
-    const RAWINPUT* input = reinterpret_cast<const RAWINPUT*>(buffer.data());
+    const RAWINPUT* input = reinterpret_cast<const RAWINPUT*>(bufferData);
 
-    // Decide before updating aggregate state: the blocked-down bookkeeping describes the state
-    // before this packet. The same decision is cached by HRAWINPUT and reused by GetRawInputData.
-    const RawInputSanitizeDecision decision = GetRawInputSanitizeDecisionLocked(rawInputHandle, *input);
+    bool mustReachGame = false;
+    if (gBlockingActive.load(std::memory_order_relaxed))
+    {
+        // Decide before updating aggregate state: the blocked-down bookkeeping describes the state
+        // before this packet. The same decision is cached by HRAWINPUT and reused by GetRawInputData.
+        const RawInputSanitizeDecision decision = GetRawInputSanitizeDecisionLocked(rawInputHandle, *input);
 
-    // A fully-passed keyboard packet can contain an owed key-up. A partially-sanitized mouse packet
-    // can contain owed button-up(s) while movement/new presses are removed. In both cases WM_INPUT
-    // must reach the game so it gets a chance to call GetRawInputData and receive the sanitized data.
-    const bool mustReachGame =
-        (input->header.dwType == RIM_TYPEKEYBOARD && decision.Action == RawSanitizeAction::Pass) ||
-        (input->header.dwType == RIM_TYPEMOUSE &&
-         decision.Action == RawSanitizeAction::SanitizeMouseKeepAllowedButtonUps);
+        // A fully-passed keyboard packet can contain an owed key-up. A partially-sanitized mouse packet
+        // can contain owed button-up(s) while movement/new presses are removed. In both cases WM_INPUT
+        // must reach the game so it gets a chance to call GetRawInputData and receive the sanitized data.
+        mustReachGame =
+            (input->header.dwType == RIM_TYPEKEYBOARD && decision.Action == RawSanitizeAction::Pass) ||
+            (input->header.dwType == RIM_TYPEMOUSE &&
+             decision.Action == RawSanitizeAction::SanitizeMouseKeepAllowedButtonUps);
+    }
 
     UpdateStateFromRawInputLocked(*input);
 
@@ -813,6 +825,9 @@ UINT WINAPI hkGetRawInputData(HRAWINPUT rawInput, UINT command, LPVOID data, PUI
     if (data == nullptr)
         return result;
 
+    if (!gBlockingActive.load(std::memory_order_relaxed))
+        return result;
+
     if (result < static_cast<UINT>(sizeof(RAWINPUTHEADER)))
         return result;
 
@@ -853,6 +868,9 @@ UINT WINAPI hkGetRawInputBuffer(PRAWINPUT data, PUINT size, UINT headerSize)
         return result;
 
     if (data == nullptr || bufferSize == 0)
+        return result;
+
+    if (!gBlockingActive.load(std::memory_order_relaxed))
         return result;
 
     BYTE* const bufferBegin = reinterpret_cast<BYTE*>(data);

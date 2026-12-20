@@ -1643,6 +1643,13 @@ HRESULT FGHooks::FGPresent(IDXGISwapChain* This, UINT SyncInterval, UINT Flags,
     else
         result = o_FGSCPresent1((IDXGISwapChain1*) This, SyncInterval, Flags, pPresentParameters);
 
+    if (fgMutexGuard.feature != nullptr)
+    {
+        LOG_TRACE("Releasing FG->Mutex: {}", fgMutexGuard.feature->Mutex.getOwner());
+        fgMutexGuard.feature->Mutex.unlockThis(2);
+        fgMutexGuard.feature = nullptr;
+    }
+
     if (gameQueue != nullptr)
         InputCommon::fg_game_present(gameQueue, true, frameMultiplier);
 
@@ -1720,13 +1727,6 @@ HRESULT FGHooks::FGPresent(IDXGISwapChain* This, UINT SyncInterval, UINT Flags,
         _semaphore != nullptr)
     {
         ReleaseSemaphore(_semaphore, 1, nullptr);
-    }
-
-    if (fgMutexGuard.feature != nullptr)
-    {
-        LOG_TRACE("Releasing FG->Mutex: {}", fgMutexGuard.feature->Mutex.getOwner());
-        fgMutexGuard.feature->Mutex.unlockThis(2);
-        fgMutexGuard.feature = nullptr;
     }
 
     LOG_DEBUG("Present finished");

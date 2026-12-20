@@ -295,10 +295,30 @@ bool FSRFG_Vk::CreateSwapchain(VkDevice device, const VkSwapchainCreateInfoKHR* 
         // Logs why the swapchain can't be created, SDK 2.x takes it without a context
         if (_ffxSwapchain->vkBackendV2)
         {
+            uint32_t debugLevel = FFX_API_CONFIGURE_GLOBALDEBUG_LEVEL_SILENCE;
+            switch (spdlog::default_logger()->level())
+            {
+            case spdlog::level::trace:
+            case spdlog::level::debug:
+            case spdlog::level::info:
+                debugLevel = FFX_API_CONFIGURE_GLOBALDEBUG_LEVEL_VERBOSE;
+                break;
+            case spdlog::level::warn:
+                debugLevel = FFX_API_CONFIGURE_GLOBALDEBUG_LEVEL_WARNINGS;
+                break;
+            case spdlog::level::err:
+            case spdlog::level::critical:
+                debugLevel = FFX_API_CONFIGURE_GLOBALDEBUG_LEVEL_ERRORS;
+                break;
+            default:
+                debugLevel = FFX_API_CONFIGURE_GLOBALDEBUG_LEVEL_SILENCE;
+                break;
+            }
+
             ffxConfigureDescGlobalDebug1 fgLogging {};
             fgLogging.header.type = FFX_API_CONFIGURE_DESC_TYPE_GLOBALDEBUG1;
             fgLogging.fpMessage = &fgLogCallback;
-            fgLogging.debugLevel = FFX_API_CONFIGURE_GLOBALDEBUG_LEVEL_VERBOSE;
+            fgLogging.debugLevel = debugLevel;
             _ffxSwapchain->Configure(nullptr, &fgLogging.header);
         }
     }
@@ -594,10 +614,30 @@ void FSRFG_Vk::CreateContext()
         return;
     }
 
+    uint32_t debugLevel = FFX_API_CONFIGURE_GLOBALDEBUG_LEVEL_SILENCE;
+    switch (spdlog::default_logger()->level())
+    {
+    case spdlog::level::trace:
+    case spdlog::level::debug:
+    case spdlog::level::info:
+        debugLevel = FFX_API_CONFIGURE_GLOBALDEBUG_LEVEL_VERBOSE;
+        break;
+    case spdlog::level::warn:
+        debugLevel = FFX_API_CONFIGURE_GLOBALDEBUG_LEVEL_WARNINGS;
+        break;
+    case spdlog::level::err:
+    case spdlog::level::critical:
+        debugLevel = FFX_API_CONFIGURE_GLOBALDEBUG_LEVEL_ERRORS;
+        break;
+    default:
+        debugLevel = FFX_API_CONFIGURE_GLOBALDEBUG_LEVEL_SILENCE;
+        break;
+    }
+
     ffxConfigureDescGlobalDebug1 fgLogging {};
     fgLogging.header.type = FFX_API_CONFIGURE_DESC_TYPE_GLOBALDEBUG1;
     fgLogging.fpMessage = &fgLogCallback;
-    fgLogging.debugLevel = FFX_API_CONFIGURE_GLOBALDEBUG_LEVEL_VERBOSE;
+    fgLogging.debugLevel = debugLevel;
     _ffx->Configure(&_fgContext, &fgLogging.header);
 
     ConfigureFramePaceTuning();

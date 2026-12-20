@@ -9,6 +9,7 @@ namespace OptiInput
 {
 
 InputState _state;
+std::atomic<bool> gBlockingActive { false };
 
 GetAsyncKeyState_t o_GetAsyncKeyState = ::GetAsyncKeyState;
 GetKeyState_t o_GetKeyState = ::GetKeyState;
@@ -102,10 +103,15 @@ void HandleBlockingFocusLossLocked()
 namespace
 {
 std::mutex optionalInputIntegrationMutex;
+ULONGLONG lastOptionalInputIntegrationTick = 0;
 
 void UpdateOptionalInputIntegrations()
 {
+    const ULONGLONG now = GetTickCount64();
     std::scoped_lock integrationLock(optionalInputIntegrationMutex);
+
+    if (lastOptionalInputIntegrationTick != 0 && (now - lastOptionalInputIntegrationTick) < 2000)
+        return;
 
     {
         std::unique_lock stateLock(_state.Mutex);
@@ -114,6 +120,7 @@ void UpdateOptionalInputIntegrations()
             return;
     }
 
+    lastOptionalInputIntegrationTick = now;
     UpdateGameInputIntegration();
     UpdateXInputIntegration();
     UpdateDirectInputIntegration();
@@ -207,14 +214,14 @@ void LogInputHealthSnapshotLocked(const char* origin)
 
     frameIndex++;
 
-    HWND foregroundHwnd = GetForegroundWindow();
-    DWORD foregroundProcessId = 0;
-    DWORD foregroundThreadId = 0;
-
-    if (foregroundHwnd != nullptr)
-        foregroundThreadId = GetWindowThreadProcessId(foregroundHwnd, &foregroundProcessId);
-
     RefreshInputAcquisitionModeLocked();
+
+    if (!spdlog::should_log(spdlog::level::debug) && !spdlog::should_log(spdlog::level::warn))
+        return;
+
+    HWND foregroundHwnd = _state.LastForegroundHwnd;
+    DWORD foregroundProcessId = _state.LastForegroundProcessId;
+    DWORD foregroundThreadId = _state.LastForegroundThreadId;
 
     const bool stateChanged =
         lastTargetHwnd != _state.TargetHwnd || lastInputHwnd != _state.InputHwnd ||
@@ -370,6 +377,7 @@ void LogInputHealthSnapshotLocked(const char* origin)
     lastExternalVirtualMouseActive = _state.ExternalVirtualMouseActive;
     lastExternalVirtualMouseAuthoritative = _state.ExternalVirtualMouseAuthoritative;
     lastExternalLowLevelMouseHookInstalled = _state.ExternalLowLevelMouseHookInstalled;
+    lastAcquisitionMode = _state.AcquisitionMode;
     lastTargetProcessId = _state.TargetProcessId;
     lastInputProcessId = _state.InputProcessId;
 }
@@ -691,43 +699,43 @@ void PollInputFallbackLocked()
 
     const DWORD time = GetTickCount();
 
-    POINT screenPos {};
-    const bool haveCursor = RealGetCursorPosSafe(&screenPos) != FALSE;
-    const HWND coordinateHwnd = GetPolledCoordinateHwndLocked();
-
-    if (haveCursor && coordinateHwnd != nullptr)
-    {
-        POINT clientPos = screenPos;
-        if (ScreenToClient(coordinateHwnd, &clientPos))
-        {
-            _state.MouseScreenPos = screenPos;
-
-            const bool usedVirtualMouse = ApplyExternalVirtualMouseLocked(coordinateHwnd, clientPos);
-            if (!usedVirtualMouse)
-            {
-                if (clientPos.x != _state.MouseClientPos.x || clientPos.y != _state.MouseClientPos.y)
-                    _state.PolledMouseUsedThisFrame = true;
-
-                _state.MouseClientPos = clientPos;
-            }
-            else if (_state.ExternalVirtualMouseUsedThisFrame)
-            {
-                _state.PolledMouseUsedThisFrame = true;
-            }
-        }
-    }
-
-    _state.PolledMouseUsedThisFrame |= PollMouseButtonLocked(VK_LBUTTON, 0, time);
-    _state.PolledMouseUsedThisFrame |= PollMouseButtonLocked(VK_RBUTTON, 1, time);
-    _state.PolledMouseUsedThisFrame |= PollMouseButtonLocked(VK_MBUTTON, 2, time);
-    _state.PolledMouseUsedThisFrame |= PollMouseButtonLocked(VK_XBUTTON1, 3, time);
-    _state.PolledMouseUsedThisFrame |= PollMouseButtonLocked(VK_XBUTTON2, 4, time);
-
-    if (_state.PolledMouseUsedThisFrame)
-        _state.PolledMouseFrameCount++;
-
     if (_state.MenuVisible)
     {
+        POINT screenPos {};
+        const bool haveCursor = RealGetCursorPosSafe(&screenPos) != FALSE;
+        const HWND coordinateHwnd = GetPolledCoordinateHwndLocked();
+
+        if (haveCursor && coordinateHwnd != nullptr)
+        {
+            POINT clientPos = screenPos;
+            if (ScreenToClient(coordinateHwnd, &clientPos))
+            {
+                _state.MouseScreenPos = screenPos;
+
+                const bool usedVirtualMouse = ApplyExternalVirtualMouseLocked(coordinateHwnd, clientPos);
+                if (!usedVirtualMouse)
+                {
+                    if (clientPos.x != _state.MouseClientPos.x || clientPos.y != _state.MouseClientPos.y)
+                        _state.PolledMouseUsedThisFrame = true;
+
+                    _state.MouseClientPos = clientPos;
+                }
+                else if (_state.ExternalVirtualMouseUsedThisFrame)
+                {
+                    _state.PolledMouseUsedThisFrame = true;
+                }
+            }
+        }
+
+        _state.PolledMouseUsedThisFrame |= PollMouseButtonLocked(VK_LBUTTON, 0, time);
+        _state.PolledMouseUsedThisFrame |= PollMouseButtonLocked(VK_RBUTTON, 1, time);
+        _state.PolledMouseUsedThisFrame |= PollMouseButtonLocked(VK_MBUTTON, 2, time);
+        _state.PolledMouseUsedThisFrame |= PollMouseButtonLocked(VK_XBUTTON1, 3, time);
+        _state.PolledMouseUsedThisFrame |= PollMouseButtonLocked(VK_XBUTTON2, 4, time);
+
+        if (_state.PolledMouseUsedThisFrame)
+            _state.PolledMouseFrameCount++;
+
         // Skip full 256-key polling if window messages already delivered keyboard events this frame
         if (!_state.ReceivedWindowMessageThisFrame)
         {
@@ -743,25 +751,7 @@ void PollInputFallbackLocked()
     }
     else
     {
-        // When overlay menu is closed, poll only potential shortcut/toggle keys + configured user hotkeys
-        static const int shortcutKeys[] = {
-            VK_INSERT, VK_DELETE, VK_HOME, VK_END, VK_PRIOR, VK_NEXT,
-            VK_F1, VK_F2, VK_F3, VK_F4, VK_F5, VK_F6, VK_F7, VK_F8, VK_F9, VK_F10, VK_F11, VK_F12,
-            VK_PAUSE, VK_SCROLL, VK_SNAPSHOT, VK_OEM_3
-        };
-
-        auto pollKey = [&](int vk) {
-            if (vk <= 0 || vk >= 256)
-                return;
-            const bool wasDown = _state.Keys[vk].Down;
-            PollVirtualKeyLocked(vk, time);
-            if (_state.Keys[vk].Down != wasDown || _state.Keys[vk].Pressed || _state.Keys[vk].Released)
-                _state.PolledKeyboardUsedThisFrame = true;
-        };
-
-        for (int vk : shortcutKeys)
-            pollKey(vk);
-
+        // When overlay menu is closed, skip cursor/mouse polling and poll only the 4 configured hotkey VKs
         auto cfg = Config::Instance();
         const int customKeys[] = {
             cfg->ShortcutKey.value_or_default(),
@@ -769,11 +759,29 @@ void PollInputFallbackLocked()
             cfg->FpsCycleShortcutKey.value_or_default(),
             cfg->FGShortcutKey.value_or_default(),
         };
-        for (int vk : customKeys)
+
+        for (std::size_t i = 0; i < std::size(customKeys); ++i)
         {
-            const bool alreadyPolled = std::ranges::any_of(shortcutKeys, [vk](int k) { return k == vk; });
-            if (!alreadyPolled)
-                pollKey(vk);
+            const int vk = customKeys[i];
+            if (vk <= 0 || vk >= 256)
+                continue;
+
+            bool duplicate = false;
+            for (std::size_t j = 0; j < i; ++j)
+            {
+                if (customKeys[j] == vk)
+                {
+                    duplicate = true;
+                    break;
+                }
+            }
+            if (duplicate)
+                continue;
+
+            const bool wasDown = _state.Keys[vk].Down;
+            PollVirtualKeyLocked(vk, time);
+            if (_state.Keys[vk].Down != wasDown || _state.Keys[vk].Pressed || _state.Keys[vk].Released)
+                _state.PolledKeyboardUsedThisFrame = true;
         }
     }
 
@@ -797,6 +805,7 @@ void ApplyMenuVisibilityChangeLocked(bool visible)
     _state.BlockMouse = visible;
     _state.BlockKeyboard = visible;
     _state.BlockCursor = visible;
+    gBlockingActive.store(visible, std::memory_order_release);
 
     if (wasMenuVisible != visible)
     {
@@ -979,6 +988,8 @@ void ResetStateAfterShutdown()
     _state.BlockMouse = false;
     _state.BlockKeyboard = false;
     _state.BlockCursor = false;
+    gBlockingActive.store(false, std::memory_order_release);
+    lastOptionalInputIntegrationTick = 0;
 
     _state.RawMouseTargetHwnd = nullptr;
     _state.RawKeyboardTargetHwnd = nullptr;
@@ -1200,15 +1211,30 @@ static void BeginFrameLocked(HWND targetHwnd, HWND inputHwnd, bool hasInputHwnd,
     //   FeedImGui() publishes the accumulated state.
     //   EndFrame() applies the menu block policy for the next frame and clears transients.
 
+    static std::uint64_t validationFrameCounter = 0;
+    validationFrameCounter++;
+
+    bool hwndChanged = false;
     if (targetHwnd != nullptr && (targetHwnd != _state.TargetHwnd || isUwp != _state.IsUwp))
+    {
         SetTargetWindow(targetHwnd, isUwp, _state.UseWndProcSubclass);
+        hwndChanged = true;
+    }
 
     if (hasInputHwnd && inputHwnd != _state.InputHwnd)
+    {
         SetInputWindow(inputHwnd, _state.UseWndProcSubclass, true);
+        hwndChanged = true;
+    }
 
-    ValidateTargetWindowLocked();
-    ValidateInputWindowLocked();
-    ValidateWindowSubclassLocked();
+    if (hwndChanged || _state.TargetHwnd == nullptr || _state.LastValidationFrame == 0 ||
+        (validationFrameCounter - _state.LastValidationFrame) >= 30)
+    {
+        ValidateTargetWindowLocked();
+        ValidateInputWindowLocked();
+        ValidateWindowSubclassLocked();
+        _state.LastValidationFrame = validationFrameCounter;
+    }
 
     UpdateFocusState(_state.TargetHwnd);
     EnsureExternalRawInputSinkLocked();

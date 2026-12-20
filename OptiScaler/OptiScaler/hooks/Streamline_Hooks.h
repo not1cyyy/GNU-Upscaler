@@ -1,5 +1,6 @@
 #pragma once
 #include "SysUtils.h"
+#include <string_view>
 
 #include <sl.h>
 #include <sl1.h>
@@ -385,7 +386,7 @@ class StreamlineHooks
     static bool hk_setVoid(void* self, const char* key, void** value);
 
     // Logging
-    static char* trimStreamlineLog(const char* msg);
+    static std::string_view trimStreamlineLog(const char* msg);
     static void streamlineLogCallback(sl::LogType type, const char* msg);
     static void streamlineLogCallback_sl1(sl1::LogType type, const char* msg);
 

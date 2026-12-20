@@ -454,12 +454,6 @@ bool FSRFG_Dx12::Dispatch()
     ffxReturnCode_t retCode = FfxApiProxy::D3D12_Configure(&_fgContext, &fgConfig.header);
     LOG_DEBUG("D3D12_Configure result: {0:X}, frame: {1}, fIndex: {2}", retCode, willDispatchFrame, fIndex);
 
-    ffxConfigureDescGlobalDebug1 fgLogging = {};
-    fgLogging.header.type = FFX_API_CONFIGURE_DESC_TYPE_GLOBALDEBUG1;
-    fgLogging.fpMessage = &fgLogCallback;
-    fgLogging.debugLevel = FFX_API_CONFIGURE_GLOBALDEBUG_LEVEL_VERBOSE;
-    ffxReturnCode_t loggingRetCode = FfxApiProxy::D3D12_Configure(&_fgContext, &fgLogging.header);
-
     bool dispatchResult = false;
     if (retCode == FFX_API_RETURN_OK && _isActive)
     {
@@ -1405,6 +1399,35 @@ void FSRFG_Dx12::CreateContext(ID3D12Device* device, FG_Constants& fgConstants)
         LOG_INFO("D3D12_CreateContext result: {:X}", retCode);
         _isActive = (retCode == FFX_API_RETURN_OK);
         _lastDispatchedFrame = 0;
+
+        if (_isActive)
+        {
+            uint32_t debugLevel = FFX_API_CONFIGURE_GLOBALDEBUG_LEVEL_SILENCE;
+            switch (spdlog::default_logger()->level())
+            {
+            case spdlog::level::trace:
+            case spdlog::level::debug:
+            case spdlog::level::info:
+                debugLevel = FFX_API_CONFIGURE_GLOBALDEBUG_LEVEL_VERBOSE;
+                break;
+            case spdlog::level::warn:
+                debugLevel = FFX_API_CONFIGURE_GLOBALDEBUG_LEVEL_WARNINGS;
+                break;
+            case spdlog::level::err:
+            case spdlog::level::critical:
+                debugLevel = FFX_API_CONFIGURE_GLOBALDEBUG_LEVEL_ERRORS;
+                break;
+            default:
+                debugLevel = FFX_API_CONFIGURE_GLOBALDEBUG_LEVEL_SILENCE;
+                break;
+            }
+
+            ffxConfigureDescGlobalDebug1 fgLogging = {};
+            fgLogging.header.type = FFX_API_CONFIGURE_DESC_TYPE_GLOBALDEBUG1;
+            fgLogging.fpMessage = &fgLogCallback;
+            fgLogging.debugLevel = debugLevel;
+            FfxApiProxy::D3D12_Configure(&_fgContext, &fgLogging.header);
+        }
     }
 
     LOG_DEBUG("Create");

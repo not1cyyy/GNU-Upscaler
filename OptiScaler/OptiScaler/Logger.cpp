@@ -7,6 +7,7 @@
 #include "spdlog/sinks/basic_file_sink.h"
 #include "spdlog/sinks/stdout_color_sinks.h"
 #include "spdlog/sinks/callback_sink.h"
+#include "spdlog/sinks/null_sink.h"
 #include <include/spdlog_sink/debug_sink.h>
 
 #include "Util.h"
@@ -69,9 +70,6 @@ void PrepareLogger()
 {
     try
     {
-        if (spdlog::default_logger() != nullptr)
-            spdlog::default_logger().reset();
-
         if (Config::Instance()->LogToConsole.value_or_default() || Config::Instance()->LogToFile.value_or_default() ||
             Config::Instance()->LogToNGX.value_or_default() || Config::Instance()->LogToDebug.value_or_default())
         {
@@ -127,26 +125,29 @@ void PrepareLogger()
                 sinks.push_back(file_sink);
             }
 
-            auto callback_sink = std::make_shared<spdlog::sinks::callback_sink_mt>(
-                [](const spdlog::details::log_msg& msg)
-                {
-                    if (Config::Instance()->LogToNGX.value_or_default() &&
-                        State::Instance().NVNGX_Logger.LoggingCallback != nullptr &&
-                        State::Instance().NVNGX_Logger.MinimumLoggingLevel != NVSDK_NGX_LOGGING_LEVEL_OFF &&
-                        (State::Instance().NVNGX_Logger.MinimumLoggingLevel == NVSDK_NGX_LOGGING_LEVEL_VERBOSE ||
-                         msg.level >= spdlog::level::info))
+            if (Config::Instance()->LogToNGX.value_or_default())
+            {
+                auto callback_sink = std::make_shared<spdlog::sinks::callback_sink_mt>(
+                    [](const spdlog::details::log_msg& msg)
                     {
-                        // payload isn't null terminated
-                        std::string message(msg.payload.data(), msg.payload.size());
-                        State::Instance().NVNGX_Logger.LoggingCallback(message.c_str(), NVSDK_NGX_LOGGING_LEVEL_ON,
-                                                                       NVSDK_NGX_Feature_SuperSampling);
-                    }
-                });
+                        if (Config::Instance()->LogToNGX.value_or_default() &&
+                            State::Instance().NVNGX_Logger.LoggingCallback != nullptr &&
+                            State::Instance().NVNGX_Logger.MinimumLoggingLevel != NVSDK_NGX_LOGGING_LEVEL_OFF &&
+                            (State::Instance().NVNGX_Logger.MinimumLoggingLevel == NVSDK_NGX_LOGGING_LEVEL_VERBOSE ||
+                             msg.level >= spdlog::level::info))
+                        {
+                            // payload isn't null terminated
+                            std::string message(msg.payload.data(), msg.payload.size());
+                            State::Instance().NVNGX_Logger.LoggingCallback(message.c_str(), NVSDK_NGX_LOGGING_LEVEL_ON,
+                                                                           NVSDK_NGX_Feature_SuperSampling);
+                        }
+                    });
 
-            callback_sink->set_level(spdlog::level::level_enum::trace);
-            callback_sink->set_pattern("[%H:%M:%S.%f] [%L] %v");
+                callback_sink->set_level(spdlog::level::level_enum::trace);
+                callback_sink->set_pattern("[%H:%M:%S.%f] [%L] %v");
 
-            sinks.push_back(callback_sink);
+                sinks.push_back(callback_sink);
+            }
 
             if (Config::Instance()->LogAsync.value_or_default())
             {
@@ -161,9 +162,16 @@ void PrepareLogger()
             }
 
             shared_logger->set_level((spdlog::level::level_enum) Config::Instance()->LogLevel.value_or_default());
-            shared_logger->flush_on(spdlog::level::trace);
+            shared_logger->flush_on(spdlog::level::err);
 
             spdlog::set_default_logger(shared_logger);
+        }
+        else
+        {
+            auto null_sink = std::make_shared<spdlog::sinks::null_sink_st>();
+            auto null_logger = std::make_shared<spdlog::logger>("null_logger", null_sink);
+            null_logger->set_level(spdlog::level::off);
+            spdlog::set_default_logger(null_logger);
         }
     }
     catch (const spdlog::spdlog_ex& ex)

@@ -54,6 +54,7 @@ class FrameLimit
 
     static void registerWaitableHandle(HANDLE handle);
     static bool isTrackedWaitable(HANDLE handle);
+    static bool isFrontEdgeJitActive();
 
     static void onSimulationStart();
     static void onVulkanAcquire(uint64_t acquireDurationNs, bool dxgiBacked = false);

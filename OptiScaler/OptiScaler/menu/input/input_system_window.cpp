@@ -328,6 +328,15 @@ bool ValidateInputWindowLocked()
     if (_state.InputHwnd == nullptr)
         return false;
 
+    if (_state.InputHwnd == _state.TargetHwnd && _state.TargetHwnd != nullptr && !_state.ExternalTargetProcess &&
+        _state.TargetRootHwnd != nullptr)
+    {
+        _state.InputRootHwnd = _state.TargetRootHwnd;
+        _state.InputProcessId = _state.TargetProcessId;
+        _state.InputThreadId = _state.TargetThreadId;
+        return true;
+    }
+
     HWND rootHwnd = nullptr;
     DWORD processId = 0;
     DWORD threadId = 0;
@@ -420,10 +429,7 @@ bool InstallWindowSubclass(HWND hwnd)
 
 void ValidateWindowSubclassLocked()
 {
-    if (!_state.UseWndProcSubclass || !_state.WndProcSubclassed)
-        return;
-
-    if (!ValidateInputWindowLocked())
+    if (!_state.UseWndProcSubclass || !_state.WndProcSubclassed || _state.InputHwnd == nullptr)
         return;
 
     WNDPROC currentWndProc = nullptr;
@@ -576,6 +582,10 @@ void UpdateFocusState(HWND targetHwnd)
 
     if (foreground != nullptr)
         foregroundThreadId = GetWindowThreadProcessId(foreground, &foregroundProcessId);
+
+    _state.LastForegroundHwnd = foreground;
+    _state.LastForegroundProcessId = foregroundProcessId;
+    _state.LastForegroundThreadId = foregroundThreadId;
 
     if (foreground == nullptr)
     {

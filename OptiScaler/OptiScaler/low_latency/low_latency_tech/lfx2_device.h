@@ -130,6 +130,14 @@ class Lfx2Device
     std::unique_ptr<lfx2::Dx12Context> dx12;
     lfx2::FramePtr implicit_frame;
     bool dx12_submitting = false; // Under lock
+    bool vk_submitting = false;   // Under lock
+    std::vector<ID3D12CommandList*> scratch_dx12_lists;
+    std::vector<VkSubmitInfo2> scratch_vk_infos2;
+    std::vector<VkCommandBufferSubmitInfo> scratch_vk_first_cmds2;
+    std::vector<VkCommandBufferSubmitInfo> scratch_vk_last_cmds2;
+    std::vector<VkSemaphoreSubmitInfo> scratch_vk_last_sigs2;
+    std::vector<VkSubmitInfo> scratch_vk_infos;
+    std::vector<VkCommandBuffer> scratch_vk_first_cmds;
     std::shared_mutex queue_mutex;
     std::unordered_map<ID3D12CommandQueue*, bool> frame_queues;
 

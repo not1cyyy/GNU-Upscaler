@@ -445,6 +445,35 @@ bool InputCommon::update_low_latency_tech(IUnknown* pDevice, API api, std::optio
         return true;
     }
 
+    // Lock-free fast-path when config, FG output, API, and available inputs are unchanged
+    static std::atomic<bool> s_fastPathValid { false };
+    static std::atomic<int> s_fastDesiredInput { -1 };
+    static std::atomic<int> s_fastConfiguredOutput { -1 };
+    static std::atomic<int> s_fastActiveFgOutput { -1 };
+    static std::atomic<int> s_fastApi { -1 };
+    static std::atomic<unsigned long> s_fastAvailableInputs { 0 };
+    static std::atomic<bool> s_fastXefgUsesOutputXell { false };
+
+    const auto configuredOutputVal = Config::Instance()->LowLatencyOutput.value_or_default();
+    const auto activeFgOutputVal = State::Instance().activeFgOutput;
+    const unsigned long availMask = avaliableInputs.to_ulong();
+    const bool xefgUsesXell = xefg_uses_output_xell.load(std::memory_order_relaxed);
+
+    if (!mode.has_value() && s_fastPathValid.load(std::memory_order_acquire) &&
+        currently_active_tech.load() != nullptr && activeOutput != LowLatencyMode::None && api == output_api &&
+        s_fastDesiredInput.load(std::memory_order_relaxed) == static_cast<int>(desiredInput) &&
+        s_fastConfiguredOutput.load(std::memory_order_relaxed) == static_cast<int>(configuredOutputVal) &&
+        s_fastActiveFgOutput.load(std::memory_order_relaxed) == static_cast<int>(activeFgOutputVal) &&
+        s_fastApi.load(std::memory_order_relaxed) == static_cast<int>(api) &&
+        s_fastAvailableInputs.load(std::memory_order_relaxed) == availMask &&
+        s_fastXefgUsesOutputXell.load(std::memory_order_relaxed) == xefgUsesXell)
+    {
+        delay_deinit = 0;
+        return true;
+    }
+
+    const LowLatencyInput rawDesiredInput = desiredInput;
+
     // TODO: add option for totally disabling specific inputs on boot
 
     if (auto forced = forced_input())
@@ -542,8 +571,21 @@ bool InputCommon::update_low_latency_tech(IUnknown* pDevice, API api, std::optio
     if (activeOutput == desiredMode && api == output_api)
     {
         delay_deinit = 0;
+        if (!mode.has_value() && currently_active_tech.load() != nullptr && activeOutput != LowLatencyMode::None &&
+            failed_output == LowLatencyMode::None)
+        {
+            s_fastDesiredInput.store(static_cast<int>(rawDesiredInput), std::memory_order_relaxed);
+            s_fastConfiguredOutput.store(static_cast<int>(configuredOutputVal), std::memory_order_relaxed);
+            s_fastActiveFgOutput.store(static_cast<int>(activeFgOutputVal), std::memory_order_relaxed);
+            s_fastApi.store(static_cast<int>(api), std::memory_order_relaxed);
+            s_fastAvailableInputs.store(availMask, std::memory_order_relaxed);
+            s_fastXefgUsesOutputXell.store(xefgUsesXell, std::memory_order_relaxed);
+            s_fastPathValid.store(true, std::memory_order_release);
+        }
         return true;
     }
+
+    s_fastPathValid.store(false, std::memory_order_release);
 
     // Beyond this point activeOutput needs changing
 
@@ -623,26 +665,26 @@ void InputCommon::add_marker_to_report(const MarkerParams& marker_params)
     {
     case MarkerType::SIMULATION_START:
         _2nd_last_sim_start = last_sim_start;
-        last_sim_start = Util::GetTimestamp() / 1000;
-        current_report->simStartTime = last_sim_start;
+        last_sim_start = current_timestamp;
+        current_report->simStartTime = current_timestamp;
         break;
     case MarkerType::SIMULATION_END:
-        current_report->simEndTime = Util::GetTimestamp() / 1000;
+        current_report->simEndTime = current_timestamp;
         break;
     case MarkerType::RENDERSUBMIT_START:
-        current_report->renderSubmitStartTime = Util::GetTimestamp() / 1000;
+        current_report->renderSubmitStartTime = current_timestamp;
         break;
     case MarkerType::RENDERSUBMIT_END:
-        current_report->renderSubmitEndTime = Util::GetTimestamp() / 1000;
+        current_report->renderSubmitEndTime = current_timestamp;
         break;
     case MarkerType::PRESENT_START:
-        current_report->presentStartTime = Util::GetTimestamp() / 1000;
+        current_report->presentStartTime = current_timestamp;
         break;
     case MarkerType::PRESENT_END:
-        current_report->presentEndTime = Util::GetTimestamp() / 1000;
+        current_report->presentEndTime = current_timestamp;
         break;
     case MarkerType::INPUT_SAMPLE:
-        current_report->inputSampleTime = Util::GetTimestamp() / 1000;
+        current_report->inputSampleTime = current_timestamp;
         break;
     default:
         break;
@@ -1699,12 +1741,22 @@ void InputCommon::update()
     if (auto ownXell = xefg_xell.load(); ownXell != nullptr)
     {
         static std::mutex xefgXellModeMutex;
-        std::scoped_lock lock(xefgXellModeMutex);
-        SleepMode sleepMode {};
-        sleepMode.low_latency_enabled = true;
-        sleepMode.minimum_interval_us =
+        static uint32_t lastOwnXellIntervalUs = UINT32_MAX;
+        static void* lastOwnXellPtr = nullptr;
+
+        const uint32_t minimumIntervalUs =
             fpsLimit > 0.0f ? static_cast<uint32_t>(std::round(1'000'000.0 / static_cast<double>(fpsLimit))) : 0;
-        ownXell->set_sleep_mode(&sleepMode);
+
+        std::scoped_lock lock(xefgXellModeMutex);
+        if (ownXell.get() != lastOwnXellPtr || minimumIntervalUs != lastOwnXellIntervalUs)
+        {
+            lastOwnXellPtr = ownXell.get();
+            lastOwnXellIntervalUs = minimumIntervalUs;
+            SleepMode sleepMode {};
+            sleepMode.low_latency_enabled = true;
+            sleepMode.minimum_interval_us = minimumIntervalUs;
+            ownXell->set_sleep_mode(&sleepMode);
+        }
     }
 }
 

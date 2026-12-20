@@ -89,6 +89,9 @@ class IdentifyGpu
     inline static std::vector<GpuInformation> cache {};
     inline static thread_local bool isFetching = false;
     inline static std::atomic<bool> nvidiaHint { false };
+    inline static std::atomic<bool> primarySummaryReady { false };
+    inline static std::atomic<bool> cachedDxgiIsDxvk { false };
+    inline static std::atomic<bool> cachedD3d12IsVkd3dProton { false };
 
     static std::vector<GpuInformation> checkGpuInfo();
     static void queryNvapi(GpuInformation& gpuInfo);

@@ -142,12 +142,17 @@ bool TryGetModuleFromAddress(const void* address, HMODULE& module)
 
 bool IsInternalCursorReadCaller(const void* callerAddress)
 {
-    HMODULE selfModule = nullptr;
-    HMODULE callerModule = nullptr;
+    static HMODULE selfModule = []() -> HMODULE
+    {
+        HMODULE mod = nullptr;
+        TryGetModuleFromAddress(reinterpret_cast<const void*>(&hkGetCursorPos), mod);
+        return mod;
+    }();
 
-    if (!TryGetModuleFromAddress(reinterpret_cast<const void*>(&hkGetCursorPos), selfModule))
+    if (selfModule == nullptr)
         return false;
 
+    HMODULE callerModule = nullptr;
     if (!TryGetModuleFromAddress(callerAddress, callerModule))
         return false;
 
@@ -192,6 +197,9 @@ BOOL WINAPI hkGetCursorPos(LPPOINT point)
     if (point == nullptr)
         return FALSE;
 
+    if (!gBlockingActive.load(std::memory_order_relaxed))
+        return o_GetCursorPos(point);
+
     {
         std::unique_lock lock(_state.Mutex);
 
@@ -208,6 +216,8 @@ BOOL WINAPI hkGetCursorPos(LPPOINT point)
 
 BOOL WINAPI hkSetCursorPos(int x, int y)
 {
+    if (!gBlockingActive.load(std::memory_order_relaxed))
+        return o_SetCursorPos(x, y);
     {
         std::unique_lock lock(_state.Mutex);
 
@@ -226,6 +236,9 @@ BOOL WINAPI hkGetPhysicalCursorPos(LPPOINT point)
     if (point == nullptr)
         return FALSE;
 
+    if (!gBlockingActive.load(std::memory_order_relaxed))
+        return o_GetPhysicalCursorPos != nullptr ? o_GetPhysicalCursorPos(point) : o_GetCursorPos(point);
+
     {
         std::unique_lock lock(_state.Mutex);
 
@@ -242,6 +255,8 @@ BOOL WINAPI hkGetPhysicalCursorPos(LPPOINT point)
 
 BOOL WINAPI hkSetPhysicalCursorPos(int x, int y)
 {
+    if (!gBlockingActive.load(std::memory_order_relaxed))
+        return o_SetPhysicalCursorPos != nullptr ? o_SetPhysicalCursorPos(x, y) : o_SetCursorPos(x, y);
     {
         std::unique_lock lock(_state.Mutex);
 
@@ -257,6 +272,8 @@ BOOL WINAPI hkSetPhysicalCursorPos(int x, int y)
 
 DWORD WINAPI hkGetMessagePos()
 {
+    if (!gBlockingActive.load(std::memory_order_relaxed))
+        return o_GetMessagePos();
     {
         std::unique_lock lock(_state.Mutex);
 
@@ -275,6 +292,8 @@ DWORD WINAPI hkGetMessagePos()
 int WINAPI hkGetMouseMovePointsEx(UINT pointSize, LPMOUSEMOVEPOINT point, LPMOUSEMOVEPOINT buffer, int bufferPoints,
                                   DWORD resolution)
 {
+    if (!gBlockingActive.load(std::memory_order_relaxed))
+        return o_GetMouseMovePointsEx(pointSize, point, buffer, bufferPoints, resolution);
     {
         std::unique_lock lock(_state.Mutex);
 
@@ -291,6 +310,8 @@ int WINAPI hkGetMouseMovePointsEx(UINT pointSize, LPMOUSEMOVEPOINT point, LPMOUS
 
 BOOL WINAPI hkClipCursor(const RECT* rect)
 {
+    if (!gBlockingActive.load(std::memory_order_relaxed))
+        return o_ClipCursor(rect);
     {
         std::unique_lock lock(_state.Mutex);
 
@@ -310,6 +331,9 @@ BOOL WINAPI hkGetClipCursor(LPRECT rect)
 {
     if (rect == nullptr)
         return FALSE;
+
+    if (!gBlockingActive.load(std::memory_order_relaxed))
+        return o_GetClipCursor(rect);
 
     {
         std::unique_lock lock(_state.Mutex);

@@ -220,10 +220,11 @@ inline int BusywaitUntil(uint64_t deadlineNs)
     return BusywaitUntilTicks(curTicks + deltaTicks);
 }
 
-// Leaf lock: never acquires g_pacerMutex or g_pllMutex
-std::mutex g_waitableMutex;
-std::vector<HANDLE> g_waitables;
+constexpr size_t kMaxWaitables = 16;
+std::array<std::atomic<uintptr_t>, kMaxWaitables> g_waitables {};
+std::atomic<uint32_t> g_waitableWriteIdx { 0 };
 std::atomic<bool> g_hasWaitables { false };
+std::atomic<bool> g_frontEdgeJitActive { false };
 
 // Leaf lock: never acquires g_pacerMutex
 std::mutex g_pllMutex;
@@ -821,14 +822,25 @@ void FrameLimit::registerWaitableHandle(HANDLE handle)
     if (handle == nullptr || handle == INVALID_HANDLE_VALUE)
         return;
 
-    std::scoped_lock lock(g_waitableMutex);
-    if (std::ranges::find(g_waitables, handle) == g_waitables.end())
+    const uintptr_t h = reinterpret_cast<uintptr_t>(handle);
+    bool found = false;
+    for (const auto& slot : g_waitables)
     {
-        if (g_waitables.size() >= 16)
-            g_waitables.erase(g_waitables.begin());
-        g_waitables.push_back(handle);
+        if (slot.load(std::memory_order_relaxed) == h)
+        {
+            found = true;
+            break;
+        }
     }
+
+    if (!found)
+    {
+        const uint32_t idx = g_waitableWriteIdx.fetch_add(1, std::memory_order_relaxed) % kMaxWaitables;
+        g_waitables[idx].store(h, std::memory_order_release);
+    }
+
     g_hasWaitables.store(true, std::memory_order_release);
+    g_frontEdgeJitActive.store(isLimitingActive() && currentMode() == Mode::FrontEdgeJit, std::memory_order_relaxed);
 }
 
 bool FrameLimit::isTrackedWaitable(HANDLE handle)
@@ -836,9 +848,17 @@ bool FrameLimit::isTrackedWaitable(HANDLE handle)
     if (!g_hasWaitables.load(std::memory_order_acquire) || handle == nullptr || handle == INVALID_HANDLE_VALUE)
         return false;
 
-    std::scoped_lock lock(g_waitableMutex);
-    return std::ranges::find(g_waitables, handle) != g_waitables.end();
+    const uintptr_t h = reinterpret_cast<uintptr_t>(handle);
+    for (const auto& slot : g_waitables)
+    {
+        if (slot.load(std::memory_order_acquire) == h)
+            return true;
+    }
+
+    return false;
 }
+
+bool FrameLimit::isFrontEdgeJitActive() { return g_frontEdgeJitActive.load(std::memory_order_relaxed); }
 
 void FrameLimit::onSimulationStart()
 {
@@ -959,7 +979,11 @@ void FrameLimit::recordPresentDuration(uint64_t presentDurationNs)
     UpdateGamescopeDetectorLocked(presentDurationNs);
 }
 
-void FrameLimit::shutdown() { FgVirtualVsync::Shutdown(); }
+void FrameLimit::shutdown()
+{
+    g_frontEdgeJitActive.store(false, std::memory_order_relaxed);
+    FgVirtualVsync::Shutdown();
+}
 
 void FrameLimit::ensureHighResTimerResolution() { EnsureHighResTimerResolution(); }
 
@@ -1664,6 +1688,7 @@ void FrameLimit::prePresent(bool fgActive)
     const uint64_t intervalNs = ComputeIntervalNs(fgActive);
     if (intervalNs == 0)
     {
+        g_frontEdgeJitActive.store(false, std::memory_order_relaxed);
         SyncPacerThreadPriority(false);
         std::scoped_lock lock(g_pacerMutex);
         ResetPacer(g_pacer);
@@ -1675,6 +1700,7 @@ void FrameLimit::prePresent(bool fgActive)
     g_activeIntervalNs.store(intervalNs, std::memory_order_relaxed);
 
     const int mode = static_cast<int>(currentMode());
+    g_frontEdgeJitActive.store(mode == static_cast<int>(Mode::FrontEdgeJit), std::memory_order_relaxed);
     const int gpuSyncCfg = std::clamp(Config::Instance()->FramerateLimitGpuSync.value_or_default(), 0, 2);
     uint64_t sleepDeadlineNs = 0;
 
@@ -1746,6 +1772,7 @@ void FrameLimit::postPresent(bool fgActive)
     const uint64_t intervalNs = ComputeIntervalNs(fgActive);
     if (intervalNs == 0)
     {
+        g_frontEdgeJitActive.store(false, std::memory_order_relaxed);
         SyncPacerThreadPriority(false);
         std::scoped_lock lock(g_pacerMutex);
         ResetPacer(g_pacer);
@@ -1758,6 +1785,7 @@ void FrameLimit::postPresent(bool fgActive)
     g_activeIntervalNs.store(intervalNs, std::memory_order_relaxed);
 
     const int mode = static_cast<int>(currentMode());
+    g_frontEdgeJitActive.store(mode == static_cast<int>(Mode::FrontEdgeJit), std::memory_order_relaxed);
     const int gpuSyncCfg = std::clamp(Config::Instance()->FramerateLimitGpuSync.value_or_default(), 0, 2);
     uint64_t sleepDeadlineNs = 0;
     double simSleptMs = 0.0;

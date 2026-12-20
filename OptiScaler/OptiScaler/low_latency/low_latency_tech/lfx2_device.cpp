@@ -27,6 +27,7 @@ IDXGIVkInteropDevice : public IUnknown
 };
 
 std::atomic<std::shared_ptr<Lfx2Device>> active_instance;
+std::atomic<bool> has_active { false };
 
 // Out of band queues are set apart before any output runs
 std::mutex out_of_band_mutex;
@@ -293,7 +294,12 @@ bool Lfx2Device::init_vulkan(VkDevice device)
     return true;
 }
 
-void Lfx2Device::set_active(std::shared_ptr<Lfx2Device> instance) { active_instance.store(std::move(instance)); }
+void Lfx2Device::set_active(std::shared_ptr<Lfx2Device> instance)
+{
+    const bool nonNull = (instance != nullptr);
+    active_instance.store(std::move(instance), std::memory_order_release);
+    has_active.store(nonNull, std::memory_order_release);
+}
 
 Lfx2Device::~Lfx2Device() = default;
 
@@ -442,6 +448,9 @@ void Lfx2Device::set_marker(uint64_t frame_id, uint32_t marker)
 
 void Lfx2Device::swapchain_present()
 {
+    if (!has_active.load(std::memory_order_acquire))
+        return;
+
     auto self = active_instance.load();
 
     // Native Vulkan presents come from the Vulkan hooks
@@ -476,6 +485,9 @@ void Lfx2Device::swapchain_changed()
 
 void Lfx2Device::vk_game_present(VkQueue queue)
 {
+    if (!has_active.load(std::memory_order_acquire))
+        return;
+
     auto self = active_instance.load();
 
     if (self == nullptr || self->api != Api::Vulkan || queue == VK_NULL_HANDLE)
@@ -537,6 +549,9 @@ void Lfx2Device::log_stats()
 
 void Lfx2Device::vk_driver_present()
 {
+    if (!has_active.load(std::memory_order_acquire))
+        return;
+
     if (auto self = active_instance.load(); self != nullptr && self->api == Api::Vulkan)
         self->notify_present();
 }
@@ -670,18 +685,18 @@ void Lfx2Device::dx12_execute(ID3D12CommandQueue* queue, UINT count, ID3D12Comma
     }
     else
     {
-        std::vector<ID3D12CommandList*> all;
-        all.reserve(count + 2);
+        scratch_dx12_lists.clear();
+        scratch_dx12_lists.reserve(count + 2);
 
         if (aux.execute_before)
-            all.push_back(aux.execute_before);
+            scratch_dx12_lists.push_back(aux.execute_before);
 
-        all.insert(all.end(), lists, lists + count);
+        scratch_dx12_lists.insert(scratch_dx12_lists.end(), lists, lists + count);
 
         if (aux.execute_after)
-            all.push_back(aux.execute_after);
+            scratch_dx12_lists.push_back(aux.execute_after);
 
-        o_ExecuteCommandLists(queue, (UINT) all.size(), all.data());
+        o_ExecuteCommandLists(queue, (UINT) scratch_dx12_lists.size(), scratch_dx12_lists.data());
     }
 
     dx12_submitting = false;
@@ -701,6 +716,12 @@ void Lfx2Device::dx12_execute(ID3D12CommandQueue* queue, UINT count, ID3D12Comma
 void STDMETHODCALLTYPE Lfx2Device::hkExecuteCommandLists(ID3D12CommandQueue* queue, UINT count,
                                                          ID3D12CommandList* const* lists)
 {
+    if (!has_active.load(std::memory_order_acquire))
+    {
+        o_ExecuteCommandLists(queue, count, lists);
+        return;
+    }
+
     auto self = active_instance.load();
 
     if (self == nullptr || self->api != Api::D3D12 || !self->is_tracking() || queue == nullptr ||
@@ -925,6 +946,9 @@ VkResult Lfx2Device::vk_submit(PFN_vkQueueSubmit2 submit, VkQueue queue, uint32_
 {
     std::scoped_lock guard(lock);
 
+    if (vk_submitting)
+        return submit(queue, count, submits, fence);
+
     // The tracked queue can have changed while this waited
     if (!vk_tracks_queue(queue))
         return submit(queue, count, submits, fence);
@@ -938,38 +962,47 @@ VkResult Lfx2Device::vk_submit(PFN_vkQueueSubmit2 submit, VkQueue queue, uint32_
 
     // The timestamps go after the first submission's waits and with the last one's command buffers, the semaphore
     // signals the end of the last one
-    std::vector<VkSubmitInfo2> infos(submits, submits + count);
-    std::vector<VkCommandBufferSubmitInfo> firstCommands;
-    std::vector<VkCommandBufferSubmitInfo> lastCommands;
-    std::vector<VkSemaphoreSubmitInfo> lastSignals;
+    scratch_vk_infos2.assign(submits, submits + count);
+    scratch_vk_first_cmds2.clear();
+    scratch_vk_last_cmds2.clear();
+    scratch_vk_last_sigs2.clear();
 
-    auto& first = infos.front();
-    firstCommands.push_back({ VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, aux->submit_before, 0 });
-    firstCommands.insert(firstCommands.end(), first.pCommandBufferInfos,
-                         first.pCommandBufferInfos + first.commandBufferInfoCount);
-    first.commandBufferInfoCount = (uint32_t) firstCommands.size();
-    first.pCommandBufferInfos = firstCommands.data();
+    auto& first = scratch_vk_infos2.front();
+    scratch_vk_first_cmds2.reserve(first.commandBufferInfoCount + 1);
+    scratch_vk_first_cmds2.push_back({ VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, aux->submit_before, 0 });
+    scratch_vk_first_cmds2.insert(scratch_vk_first_cmds2.end(), first.pCommandBufferInfos,
+                                  first.pCommandBufferInfos + first.commandBufferInfoCount);
+    first.commandBufferInfoCount = (uint32_t) scratch_vk_first_cmds2.size();
+    first.pCommandBufferInfos = scratch_vk_first_cmds2.data();
 
-    auto& last = infos.back();
+    auto& last = scratch_vk_infos2.back();
 
-    lastCommands.assign(last.pCommandBufferInfos, last.pCommandBufferInfos + last.commandBufferInfoCount);
-    lastCommands.push_back({ VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, aux->submit_after, 0 });
-    last.commandBufferInfoCount = (uint32_t) lastCommands.size();
-    last.pCommandBufferInfos = lastCommands.data();
+    scratch_vk_last_cmds2.reserve(last.commandBufferInfoCount + 1);
+    scratch_vk_last_cmds2.assign(last.pCommandBufferInfos, last.pCommandBufferInfos + last.commandBufferInfoCount);
+    scratch_vk_last_cmds2.push_back({ VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, aux->submit_after, 0 });
+    last.commandBufferInfoCount = (uint32_t) scratch_vk_last_cmds2.size();
+    last.pCommandBufferInfos = scratch_vk_last_cmds2.data();
 
-    lastSignals.assign(last.pSignalSemaphoreInfos, last.pSignalSemaphoreInfos + last.signalSemaphoreInfoCount);
-    lastSignals.push_back({ VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, aux->signal_sem, aux->signal_sem_value,
-                            VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0 });
-    last.signalSemaphoreInfoCount = (uint32_t) lastSignals.size();
-    last.pSignalSemaphoreInfos = lastSignals.data();
+    scratch_vk_last_sigs2.reserve(last.signalSemaphoreInfoCount + 1);
+    scratch_vk_last_sigs2.assign(last.pSignalSemaphoreInfos, last.pSignalSemaphoreInfos + last.signalSemaphoreInfoCount);
+    scratch_vk_last_sigs2.push_back({ VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, aux->signal_sem,
+                                      aux->signal_sem_value, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0 });
+    last.signalSemaphoreInfoCount = (uint32_t) scratch_vk_last_sigs2.size();
+    last.pSignalSemaphoreInfos = scratch_vk_last_sigs2.data();
 
-    return submit(queue, (uint32_t) infos.size(), infos.data(), fence);
+    vk_submitting = true;
+    const VkResult res = submit(queue, (uint32_t) scratch_vk_infos2.size(), scratch_vk_infos2.data(), fence);
+    vk_submitting = false;
+    return res;
 }
 
 VkResult Lfx2Device::vk_submit(PFN_vkQueueSubmit submit, VkQueue queue, uint32_t count, const VkSubmitInfo* submits,
                                VkFence fence)
 {
     std::scoped_lock guard(lock);
+
+    if (vk_submitting)
+        return submit(queue, count, submits, fence);
 
     if (!vk_tracks_queue(queue))
         return submit(queue, count, submits, fence);
@@ -983,15 +1016,18 @@ VkResult Lfx2Device::vk_submit(PFN_vkQueueSubmit submit, VkQueue queue, uint32_t
 
     // The begin timestamp goes after the first batch's waits, a batch of its own after the last one has the end
     // timestamp and the semaphore signal. The game's batches keep their semaphores and pNext chains.
-    std::vector<VkSubmitInfo> infos(submits, submits + count);
-    std::vector<VkCommandBuffer> firstCommands;
+    scratch_vk_infos.clear();
+    scratch_vk_infos.reserve(count + 1);
+    scratch_vk_infos.assign(submits, submits + count);
+    scratch_vk_first_cmds.clear();
 
-    auto& first = infos.front();
-    firstCommands.reserve(first.commandBufferCount + 1);
-    firstCommands.push_back(aux->submit_before);
-    firstCommands.insert(firstCommands.end(), first.pCommandBuffers, first.pCommandBuffers + first.commandBufferCount);
-    first.commandBufferCount = (uint32_t) firstCommands.size();
-    first.pCommandBuffers = firstCommands.data();
+    auto& first = scratch_vk_infos.front();
+    scratch_vk_first_cmds.reserve(first.commandBufferCount + 1);
+    scratch_vk_first_cmds.push_back(aux->submit_before);
+    scratch_vk_first_cmds.insert(scratch_vk_first_cmds.end(), first.pCommandBuffers,
+                                 first.pCommandBuffers + first.commandBufferCount);
+    first.commandBufferCount = (uint32_t) scratch_vk_first_cmds.size();
+    first.pCommandBuffers = scratch_vk_first_cmds.data();
 
     VkTimelineSemaphoreSubmitInfo timeline { VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO };
     timeline.signalSemaphoreValueCount = 1;
@@ -1002,13 +1038,19 @@ VkResult Lfx2Device::vk_submit(PFN_vkQueueSubmit submit, VkQueue queue, uint32_t
     after.pCommandBuffers = &aux->submit_after;
     after.signalSemaphoreCount = 1;
     after.pSignalSemaphores = &aux->signal_sem;
-    infos.push_back(after);
+    scratch_vk_infos.push_back(after);
 
-    return submit(queue, (uint32_t) infos.size(), infos.data(), fence);
+    vk_submitting = true;
+    const VkResult res = submit(queue, (uint32_t) scratch_vk_infos.size(), scratch_vk_infos.data(), fence);
+    vk_submitting = false;
+    return res;
 }
 
 VkResult VKAPI_CALL Lfx2Device::hkQueueSubmit(VkQueue queue, uint32_t count, const VkSubmitInfo* submits, VkFence fence)
 {
+    if (!has_active.load(std::memory_order_acquire))
+        return submit_hook.original(queue, count, submits, fence);
+
     auto self = active_instance.load();
 
     if (self != nullptr && submits != nullptr)
@@ -1030,6 +1072,9 @@ VkResult VKAPI_CALL Lfx2Device::hkQueueSubmit(VkQueue queue, uint32_t count, con
 VkResult Lfx2Device::vk_hooked_submit(PFN_vkQueueSubmit2 submit, VkQueue queue, uint32_t count,
                                       const VkSubmitInfo2* submits, VkFence fence)
 {
+    if (!has_active.load(std::memory_order_acquire))
+        return submit(queue, count, submits, fence);
+
     auto self = active_instance.load();
 
     if (self != nullptr && submits != nullptr)
@@ -1068,6 +1113,9 @@ VkResult VKAPI_CALL Lfx2Device::hkQueuePresentKHR(VkQueue queue, const VkPresent
 {
     // DXVK presents on its submission thread after the frame's submissions, native presents come from the Vulkan
     // hooks
+    if (!has_active.load(std::memory_order_acquire))
+        return present_hook.original(queue, info);
+
     if (auto self = active_instance.load();
         self != nullptr && self->api == Api::D3D11Vulkan && self->vk_tracks_queue(queue))
     {

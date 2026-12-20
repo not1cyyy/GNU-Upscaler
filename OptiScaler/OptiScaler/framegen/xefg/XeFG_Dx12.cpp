@@ -118,12 +118,34 @@ bool XeFG_Dx12::CreateSwapchainContext(ID3D12Device* device)
         }
 
         LOG_INFO("XeFG context created");
-        result = XeFGProxy::SetLoggingCallback()(_swapChainContext, XEFG_SWAPCHAIN_LOGGING_LEVEL_DEBUG, xefgLogCallback,
-                                                 nullptr);
-
-        if (result != XEFG_SWAPCHAIN_RESULT_SUCCESS)
+        if (auto logLevel = spdlog::default_logger()->level(); logLevel < spdlog::level::off)
         {
-            LOG_ERROR("SetLoggingCallback error: {} ({})", magic_enum::enum_name(result), (UINT) result);
+            xefg_swapchain_logging_level_t xefgLogLevel = XEFG_SWAPCHAIN_LOGGING_LEVEL_ERROR;
+            switch (logLevel)
+            {
+            case spdlog::level::trace:
+            case spdlog::level::debug:
+                xefgLogLevel = XEFG_SWAPCHAIN_LOGGING_LEVEL_DEBUG;
+                break;
+            case spdlog::level::info:
+                xefgLogLevel = XEFG_SWAPCHAIN_LOGGING_LEVEL_INFO;
+                break;
+            case spdlog::level::warn:
+                xefgLogLevel = XEFG_SWAPCHAIN_LOGGING_LEVEL_WARNING;
+                break;
+            case spdlog::level::err:
+            case spdlog::level::critical:
+            default:
+                xefgLogLevel = XEFG_SWAPCHAIN_LOGGING_LEVEL_ERROR;
+                break;
+            }
+
+            result = XeFGProxy::SetLoggingCallback()(_swapChainContext, xefgLogLevel, xefgLogCallback, nullptr);
+
+            if (result != XEFG_SWAPCHAIN_RESULT_SUCCESS)
+            {
+                LOG_ERROR("SetLoggingCallback error: {} ({})", magic_enum::enum_name(result), (UINT) result);
+            }
         }
 
         // XeFG reads the frames of the XeLL context it gets: the XeLL output's, or its own next to a Reflex or

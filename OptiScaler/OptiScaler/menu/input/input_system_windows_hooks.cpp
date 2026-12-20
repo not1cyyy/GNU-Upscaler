@@ -141,6 +141,8 @@ HINSTANCE GetWindowsHookInstallModule(int hookType, DWORD threadId, HINSTANCE or
     return originalModule;
 }
 
+std::array<std::atomic<HOOKPROC>, MaxTrackedWindowsHooks> gWindowsHookOriginalProcs {};
+
 int AllocateWindowsHookSlotLocked(int hookType, HOOKPROC proc, HINSTANCE module, DWORD threadId)
 {
     // A hook proc can still be called after UnhookWindowsHookEx returns. Slots are taken round-robin so a freed
@@ -162,6 +164,7 @@ int AllocateWindowsHookSlotLocked(int hookType, HOOKPROC proc, HINSTANCE module,
         slot.OriginalProc = proc;
         slot.ThreadId = threadId;
         slot.Module = module;
+        gWindowsHookOriginalProcs[i].store(proc, std::memory_order_release);
         LOG_DEBUG("allocated windows hook slot:{} type:{} proc:{} module:{} threadId:{}", static_cast<unsigned>(i),
                   hookType, reinterpret_cast<std::uintptr_t>(proc), static_cast<void*>(module), threadId);
         nextSlot = i + 1;
@@ -176,6 +179,7 @@ void ClearWindowsHookSlotLocked(std::size_t slotIndex)
     if (slotIndex >= _state.WindowsHookSlots.size())
         return;
 
+    gWindowsHookOriginalProcs[slotIndex].store(nullptr, std::memory_order_release);
     _state.WindowsHookSlots[slotIndex] = {};
 }
 
@@ -398,6 +402,12 @@ bool ShouldBlockWindowsHookCallbackLocked(WindowsHookSlot& slot, int code, WPARA
 
 LRESULT CALLBACK InvokeWindowsHookProxy(std::size_t slotIndex, int code, WPARAM wParam, LPARAM lParam)
 {
+    if (!gBlockingActive.load(std::memory_order_relaxed) && slotIndex < MaxTrackedWindowsHooks)
+    {
+        if (HOOKPROC orig = gWindowsHookOriginalProcs[slotIndex].load(std::memory_order_acquire); orig != nullptr)
+            return orig(code, wParam, lParam);
+    }
+
     HHOOK hook = nullptr;
     HOOKPROC originalProc = nullptr;
     bool shouldBlock = false;

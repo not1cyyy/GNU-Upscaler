@@ -101,21 +101,16 @@ static void PatchSL1PluginJson(nlohmann::json& configJson)
         configJson["external"]["hws"]["required"] = false;
 }
 
-char* StreamlineHooks::trimStreamlineLog(const char* msg)
+std::string_view StreamlineHooks::trimStreamlineLog(const char* msg)
 {
-    char* result = (char*) malloc(strlen(msg) + 1);
-    if (!result)
-        return nullptr;
+    if (msg == nullptr)
+        return {};
 
-    strcpy(result, msg);
+    std::string_view sv(msg);
+    while (!sv.empty() && (sv.back() == '\n' || sv.back() == '\r'))
+        sv.remove_suffix(1);
 
-    size_t length = strlen(result);
-    if (length > 0 && result[length - 1] == '\n')
-    {
-        result[length - 1] = '\0';
-    }
-
-    return result;
+    return sv;
 }
 
 void StreamlineHooks::streamlineLogCallback(sl::LogType type, const char* msg)
@@ -156,26 +151,26 @@ void StreamlineHooks::streamlineLogCallback(sl::LogType type, const char* msg)
         }
     }
 
-    char* trimmed_msg = trimStreamlineLog(msg);
-    if (trimmed_msg != nullptr)
+    spdlog::level::level_enum targetLevel = spdlog::level::off;
+    switch (type)
     {
-        switch (type)
-        {
-        case sl::LogType::eWarn:
-            LOG_WARN("{}", trimmed_msg);
-            break;
-        case sl::LogType::eInfo:
-            LOG_INFO("{}", trimmed_msg);
-            break;
-        case sl::LogType::eError:
-            LOG_ERROR("{}", trimmed_msg);
-            break;
-        case sl::LogType::eCount:
-            LOG_ERROR("{}", trimmed_msg);
-            break;
-        }
+    case sl::LogType::eWarn:
+        targetLevel = spdlog::level::warn;
+        break;
+    case sl::LogType::eInfo:
+        targetLevel = spdlog::level::info;
+        break;
+    case sl::LogType::eError:
+    case sl::LogType::eCount:
+        targetLevel = spdlog::level::err;
+        break;
+    }
 
-        free(trimmed_msg);
+    if (targetLevel != spdlog::level::off && spdlog::should_log(targetLevel))
+    {
+        const std::string_view trimmed = trimStreamlineLog(msg);
+        if (!trimmed.empty())
+            spdlog::log(targetLevel, "{} {}", __FUNCTION__, trimmed);
     }
 
     if (o_logCallback != nullptr)
@@ -204,7 +199,11 @@ sl::Result StreamlineHooks::hkslInit(const sl::Preferences& pref, uint64_t sdkVe
 
     if (localPref.logMessageCallback != &streamlineLogCallback)
         o_logCallback = localPref.logMessageCallback;
-    localPref.logLevel = sl::LogLevel::eCount;
+    if (auto logLevel = spdlog::default_logger()->level(); logLevel < spdlog::level::off)
+    {
+        localPref.logLevel =
+            (logLevel <= spdlog::level::debug) ? sl::LogLevel::eVerbose : sl::LogLevel::eDefault;
+    }
     localPref.logMessageCallback = &streamlineLogCallback;
 
     // renderAPI is optional so need to be careful, should only matter for Vulkan
@@ -793,27 +792,26 @@ void StreamlineHooks::streamlineLogCallback_sl1(sl1::LogType type, const char* m
         }
     }
 
-    char* trimmed_msg = trimStreamlineLog(msg);
-
-    if (trimmed_msg != nullptr)
+    spdlog::level::level_enum targetLevel = spdlog::level::off;
+    switch (type)
     {
-        switch (type)
-        {
-        case sl1::LogType::eLogTypeWarn:
-            LOG_WARN("{}", trimmed_msg);
-            break;
-        case sl1::LogType::eLogTypeInfo:
-            LOG_INFO("{}", trimmed_msg);
-            break;
-        case sl1::LogType::eLogTypeError:
-            LOG_ERROR("{}", trimmed_msg);
-            break;
-        case sl1::LogType::eLogTypeCount:
-            LOG_ERROR("{}", trimmed_msg);
-            break;
-        }
+    case sl1::LogType::eLogTypeWarn:
+        targetLevel = spdlog::level::warn;
+        break;
+    case sl1::LogType::eLogTypeInfo:
+        targetLevel = spdlog::level::info;
+        break;
+    case sl1::LogType::eLogTypeError:
+    case sl1::LogType::eLogTypeCount:
+        targetLevel = spdlog::level::err;
+        break;
+    }
 
-        free(trimmed_msg);
+    if (targetLevel != spdlog::level::off && spdlog::should_log(targetLevel))
+    {
+        const std::string_view trimmed = trimStreamlineLog(msg);
+        if (!trimmed.empty())
+            spdlog::log(targetLevel, "{} {}", __FUNCTION__, trimmed);
     }
 
     if (o_logCallback_sl1)
@@ -828,7 +826,11 @@ bool StreamlineHooks::hkslInit_sl1(const sl1::Preferences& pref, int application
 
     if (localPref.logMessageCallback != &streamlineLogCallback_sl1)
         o_logCallback_sl1 = localPref.logMessageCallback;
-    localPref.logLevel = sl1::LogLevel::eLogLevelCount;
+    if (auto logLevel = spdlog::default_logger()->level(); logLevel < spdlog::level::off)
+    {
+        localPref.logLevel =
+            (logLevel <= spdlog::level::debug) ? sl1::LogLevel::eLogLevelVerbose : sl1::LogLevel::eLogLevelDefault;
+    }
     localPref.logMessageCallback = &streamlineLogCallback_sl1;
     return o_slInit_sl1(localPref, applicationId);
 }

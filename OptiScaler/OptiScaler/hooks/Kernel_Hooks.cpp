@@ -9,6 +9,7 @@
 #include <State.h>
 #include <Config.h>
 
+#include <atomic>
 #include <cwctype>
 #include <misc/FrameLimit.h>
 #include <misc/IdentifyGpu.h>
@@ -502,13 +503,47 @@ BOOL KernelHooks::hk_K32_FreeLibrary(HMODULE lpLibrary)
     return freeResult;
 }
 
+static bool IsCallerInSelfModule(const void* callerAddress)
+{
+    static std::atomic<uintptr_t> s_base { 0 };
+    static std::atomic<uintptr_t> s_end { 0 };
+
+    uintptr_t base = s_base.load(std::memory_order_relaxed);
+    uintptr_t end = s_end.load(std::memory_order_acquire);
+
+    if (end == 0 && dllModule != nullptr)
+    {
+        base = reinterpret_cast<uintptr_t>(dllModule);
+        const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+        if (dos->e_magic == IMAGE_DOS_SIGNATURE)
+        {
+            const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
+            if (nt->Signature == IMAGE_NT_SIGNATURE)
+            {
+                end = base + nt->OptionalHeader.SizeOfImage;
+                s_base.store(base, std::memory_order_relaxed);
+                s_end.store(end, std::memory_order_release);
+            }
+        }
+    }
+
+    if (end != 0)
+    {
+        const uintptr_t addr = reinterpret_cast<uintptr_t>(callerAddress);
+        return addr >= base && addr < end;
+    }
+
+    return Util::GetCallerModule(const_cast<void*>(callerAddress)) == dllModule;
+}
+
 VALIDATE_HOOK(hk_KB_WaitForSingleObjectEx, KernelBaseProxy::PFN_WaitForSingleObjectEx)
 DWORD WINAPI KernelHooks::hk_KB_WaitForSingleObjectEx(HANDLE hHandle, DWORD dwMilliseconds, BOOL bAlertable)
 {
     const DWORD result = o_KB_WaitForSingleObjectEx(hHandle, dwMilliseconds, bAlertable);
 
-    if (result == WAIT_OBJECT_0 && dwMilliseconds > 0 && !State::Instance().isShuttingDown &&
-        FrameLimit::isTrackedWaitable(hHandle) && Util::GetCallerModule(_ReturnAddress()) != dllModule)
+    if (result == WAIT_OBJECT_0 && dwMilliseconds > 0 && FrameLimit::isFrontEdgeJitActive() &&
+        !State::Instance().isShuttingDown && FrameLimit::isTrackedWaitable(hHandle) &&
+        !IsCallerInSelfModule(_ReturnAddress()))
     {
         FrameLimit::onSimulationStart();
     }

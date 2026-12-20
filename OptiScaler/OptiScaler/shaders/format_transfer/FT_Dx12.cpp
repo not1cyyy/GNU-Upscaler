@@ -31,13 +31,12 @@ static DXGI_FORMAT GetCreateFormat(DXGI_FORMAT fmt)
 
 bool FT_Dx12::CreateBufferResource(ID3D12Device* InDevice, ID3D12Resource* InSource, D3D12_RESOURCE_STATES InState)
 {
+    DXGI_FORMAT inFormat;
     DXGI_FORMAT createFormat;
     if (InSource != nullptr)
     {
-        auto inFormat = InSource->GetDesc().Format;
+        inFormat = InSource->GetDesc().Format;
         createFormat = StripSrgbFormat(format);
-        LOG_INFO("Input Format: {}, Create Format: {}", magic_enum::enum_name(inFormat),
-                 magic_enum::enum_name(createFormat));
     }
     else
     {
@@ -52,6 +51,8 @@ bool FT_Dx12::CreateBufferResource(ID3D12Device* InDevice, ID3D12Resource* InSou
 
     if (result && _buffer != oldBuffer)
     {
+        LOG_INFO("Input Format: {}, Create Format: {}", magic_enum::enum_name(inFormat),
+                 magic_enum::enum_name(createFormat));
         _buffer->SetName(L"FT_Buffer");
         _bufferState = InState;
     }

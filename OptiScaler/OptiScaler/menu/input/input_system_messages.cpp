@@ -921,6 +921,9 @@ bool ShouldBlockMouseMessageDispatchLocked(HWND hwnd, UINT msg, std::uint64_t& b
 
 BOOL WINAPI hkPostMessageA(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 {
+    if (!gBlockingActive.load(std::memory_order_relaxed) || !IsMouseMessage(msg))
+        return o_PostMessageA(hwnd, msg, wParam, lParam);
+
     {
         std::unique_lock lock(_state.Mutex);
 
@@ -938,6 +941,9 @@ BOOL WINAPI hkPostMessageA(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 
 BOOL WINAPI hkPostMessageW(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 {
+    if (!gBlockingActive.load(std::memory_order_relaxed) || !IsMouseMessage(msg))
+        return o_PostMessageW(hwnd, msg, wParam, lParam);
+
     {
         std::unique_lock lock(_state.Mutex);
 
@@ -955,6 +961,9 @@ BOOL WINAPI hkPostMessageW(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 
 LRESULT WINAPI hkSendMessageA(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 {
+    if (!gBlockingActive.load(std::memory_order_relaxed) || !IsMouseMessage(msg))
+        return o_SendMessageA(hwnd, msg, wParam, lParam);
+
     {
         std::unique_lock lock(_state.Mutex);
 
@@ -972,6 +981,9 @@ LRESULT WINAPI hkSendMessageA(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 
 LRESULT WINAPI hkSendMessageW(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 {
+    if (!gBlockingActive.load(std::memory_order_relaxed) || !IsMouseMessage(msg))
+        return o_SendMessageW(hwnd, msg, wParam, lParam);
+
     {
         std::unique_lock lock(_state.Mutex);
 
@@ -989,7 +1001,8 @@ LRESULT WINAPI hkSendMessageW(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 
 UINT WINAPI hkSendInput(UINT inputCount, LPINPUT inputs, int size)
 {
-    if (inputs == nullptr || inputCount == 0 || size != static_cast<int>(sizeof(INPUT)))
+    if (!gBlockingActive.load(std::memory_order_relaxed) || inputs == nullptr || inputCount == 0 ||
+        size != static_cast<int>(sizeof(INPUT)))
         return o_SendInput(inputCount, inputs, size);
 
     bool blockMouse = false;
